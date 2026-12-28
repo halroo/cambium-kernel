@@ -9,6 +9,7 @@
 
 #include <linux/syscalls.h>
 #include <linux/fs.h>
+#include <linux/darwin.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/kmod.h>
@@ -98,6 +99,8 @@ static struct file_system_type *find_filesystem(const char *name, unsigned len)
  */
 int register_filesystem(struct file_system_type *fs)
 {
+	int err;
+
 	if (fs->parameters &&
 	    !fs_validate_description(fs->name, fs->parameters))
 		return -EINVAL;
@@ -106,9 +109,15 @@ int register_filesystem(struct file_system_type *fs)
 	if (!hlist_unhashed_lockless(&fs->list))
 		return -EBUSY;
 
+	err = macho_register_fs_type(fs->name);
+	if (err)
+		return err;
+
 	guard(spinlock)(&file_systems_lock);
-	if (find_filesystem(fs->name, strlen(fs->name)))
+	if (find_filesystem(fs->name, strlen(fs->name))) {
+		macho_unregister_fs_type(fs->name);
 		return -EBUSY;
+	}
 	hlist_add_tail_rcu(&fs->list, &file_systems);
 	invalidate_filesystems_string();
 	return 0;
@@ -134,6 +143,7 @@ int unregister_filesystem(struct file_system_type *fs)
 		hlist_del_init_rcu(&fs->list);
 		invalidate_filesystems_string();
 	}
+	macho_unregister_fs_type(fs->name);
 	synchronize_rcu();
 	return 0;
 }
@@ -411,3 +421,11 @@ struct file_system_type *get_fs_type(const char *name)
 	return fs;
 }
 EXPORT_SYMBOL(get_fs_type);
+
+#ifdef CONFIG_BINFMT_MACHO
+bool macho_fs_type_registered(const char *name)
+{
+	guard(rcu)();
+	return find_filesystem(name, strlen(name)) != NULL;
+}
+#endif

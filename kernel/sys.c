@@ -18,6 +18,7 @@
 #include <linux/ksm.h>
 #include <linux/perf_event.h>
 #include <linux/resource.h>
+#include <linux/darwin.h>
 #include <linux/kernel.h>
 #include <linux/workqueue.h>
 #include <linux/capability.h>
@@ -218,7 +219,7 @@ postcore_initcall(init_overflow_sysctl);
  */
 static bool set_one_prio_perm(struct task_struct *p)
 {
-	const struct cred *cred = current_cred(), *pcred = __task_cred(p);
+	const struct cred *cred = current_cred(), *pcred = darwin_task_cred_rcu(p);
 
 	if (uid_eq(pcred->uid,  cred->euid) ||
 	    uid_eq(pcred->euid, cred->euid))
@@ -232,7 +233,7 @@ static bool set_one_prio_perm(struct task_struct *p)
  * set the priority of a task
  * - the caller must hold the RCU read lock
  */
-static int set_one_prio(struct task_struct *p, int niceval, int error)
+int set_one_prio(struct task_struct *p, int niceval, int error)
 {
 	int no_nice;
 
@@ -240,13 +241,13 @@ static int set_one_prio(struct task_struct *p, int niceval, int error)
 		error = -EPERM;
 		goto out;
 	}
-	if (niceval < task_nice(p) && !can_nice(p, niceval)) {
-		error = -EACCES;
-		goto out;
-	}
 	no_nice = security_task_setnice(p, niceval);
 	if (no_nice) {
 		error = no_nice;
+		goto out;
+	}
+	if (niceval < task_nice(p) && !can_nice(p, niceval)) {
+		error = -EACCES;
 		goto out;
 	}
 	if (error == -ESRCH)
@@ -520,7 +521,7 @@ SYSCALL_DEFINE1(setgid, gid_t, gid)
 /*
  * change the user struct in a credentials set to match the new UID
  */
-static int set_user(struct cred *new)
+int set_user(struct cred *new)
 {
 	struct user_struct *new_user;
 
@@ -533,11 +534,8 @@ static int set_user(struct cred *new)
 	return 0;
 }
 
-static void flag_nproc_exceeded(struct cred *new)
+void update_nproc_limit(const struct cred *new)
 {
-	if (new->ucounts == current_ucounts())
-		return;
-
 	/*
 	 * We don't fail in case of NPROC limit excess here because too many
 	 * poorly written programs don't check set*uid() return code, assuming
@@ -550,6 +548,12 @@ static void flag_nproc_exceeded(struct cred *new)
 		current->flags |= PF_NPROC_EXCEEDED;
 	else
 		current->flags &= ~PF_NPROC_EXCEEDED;
+}
+
+static void flag_nproc_exceeded(struct cred *new)
+{
+	if (new->ucounts != current_ucounts())
+		update_nproc_limit(new);
 }
 
 /*
@@ -705,7 +709,7 @@ SYSCALL_DEFINE1(setuid, uid_t, uid)
  * This function implements a generic ability to update ruid, euid,
  * and suid.  This allows you to implement the 4.4 compatible seteuid().
  */
-long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+int prepare_setresuid(uid_t ruid, uid_t euid, uid_t suid, struct cred **result)
 {
 	struct user_namespace *ns = current_user_ns();
 	const struct cred *old;
@@ -772,12 +776,24 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
 	if (retval < 0)
 		goto error;
 
-	flag_nproc_exceeded(new);
-	return commit_creds(new);
+	*result = new;
+	return 0;
 
 error:
 	abort_creds(new);
 	return retval;
+}
+
+long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+{
+	struct cred *new = NULL;
+	int ret;
+
+	ret = prepare_setresuid(ruid, euid, suid, &new);
+	if (ret || !new)
+		return ret;
+	flag_nproc_exceeded(new);
+	return commit_creds(new);
 }
 
 SYSCALL_DEFINE3(setresuid, uid_t, ruid, uid_t, euid, uid_t, suid)
@@ -807,7 +823,7 @@ SYSCALL_DEFINE3(getresuid, uid_t __user *, ruidp, uid_t __user *, euidp, uid_t _
 /*
  * Same as above, but for rgid, egid, sgid.
  */
-long __sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid)
+int prepare_setresgid(gid_t rgid, gid_t egid, gid_t sgid, struct cred **result)
 {
 	struct user_namespace *ns = current_user_ns();
 	const struct cred *old;
@@ -862,11 +878,23 @@ long __sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid)
 	if (retval < 0)
 		goto error;
 
-	return commit_creds(new);
+	*result = new;
+	return 0;
 
 error:
 	abort_creds(new);
 	return retval;
+}
+
+long __sys_setresgid(gid_t rgid, gid_t egid, gid_t sgid)
+{
+	struct cred *new = NULL;
+	int ret;
+
+	ret = prepare_setresgid(rgid, egid, sgid, &new);
+	if (ret || !new)
+		return ret;
+	return commit_creds(new);
 }
 
 SYSCALL_DEFINE3(setresgid, gid_t, rgid, gid_t, egid, gid_t, sgid)
@@ -1114,7 +1142,7 @@ COMPAT_SYSCALL_DEFINE1(times, struct compat_tms __user *, tbuf)
  *
  * !PF_FORKNOEXEC check to conform completely to POSIX.
  */
-SYSCALL_DEFINE2(setpgid, pid_t, pid, pid_t, pgid)
+int ksys_setpgid(pid_t pid, pid_t pgid)
 {
 	struct task_struct *p;
 	struct task_struct *group_leader = current->group_leader;
@@ -1185,6 +1213,11 @@ out:
 	rcu_read_unlock();
 	free_pids(pids);
 	return err;
+}
+
+SYSCALL_DEFINE2(setpgid, pid_t, pid, pid_t, pgid)
+{
+	return ksys_setpgid(pid, pgid);
 }
 
 static int do_getpgid(pid_t pid)
@@ -1287,6 +1320,7 @@ int ksys_setsid(void)
 	if (pid_task(sid, PIDTYPE_PGID))
 		goto out;
 
+	darwin_session_inherit(sid, task_session(group_leader));
 	group_leader->signal->leader = 1;
 	set_special_pids(pids, sid);
 
@@ -1500,7 +1534,7 @@ SYSCALL_DEFINE2(setdomainname, char __user *, name, int, len)
 }
 
 /* make sure you are allowed to change @tsk limits before calling this */
-static int do_prlimit(struct task_struct *tsk, unsigned int resource,
+int do_prlimit(struct task_struct *tsk, unsigned int resource,
 		      struct rlimit *new_rlim, struct rlimit *old_rlim)
 {
 	struct rlimit *rlim;
@@ -1716,7 +1750,7 @@ static int check_prlimit_permission(struct task_struct *task,
 	if (current == task)
 		return 0;
 
-	tcred = __task_cred(task);
+	tcred = darwin_task_cred_rcu(task);
 	id_match = (uid_eq(cred->uid, tcred->euid) &&
 		    uid_eq(cred->uid, tcred->suid) &&
 		    uid_eq(cred->uid, tcred->uid)  &&
@@ -1726,7 +1760,7 @@ static int check_prlimit_permission(struct task_struct *task,
 	if (!id_match && !ns_capable(tcred->user_ns, CAP_SYS_RESOURCE))
 		return -EPERM;
 
-	return security_task_prlimit(cred, tcred, flags);
+	return security_task_prlimit(cred, __task_cred(task), flags);
 }
 
 SYSCALL_DEFINE4(prlimit64, pid_t, pid, unsigned int, resource,

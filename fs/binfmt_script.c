@@ -14,6 +14,7 @@
 #include <linux/file.h>
 #include <linux/err.h>
 #include <linux/fs.h>
+#include <linux/darwin.h>
 
 static inline bool spacetab(char c) { return c == ' ' || c == '\t'; }
 static inline const char *next_non_spacetab(const char *first, const char *last)
@@ -133,6 +134,7 @@ static int load_script(struct linux_binprm *bprm)
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 
+	darwin_bprm_note_script(bprm);
 	bprm->interpreter = file;
 	return 0;
 }

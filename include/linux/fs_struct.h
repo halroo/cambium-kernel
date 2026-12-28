@@ -8,12 +8,17 @@
 #include <linux/seqlock.h>
 #include <linux/vfsdebug.h>
 
+struct darwin_fs;
+
 struct fs_struct {
 	int users;
 	seqlock_t seq;
 	int umask;
 	int in_exec;
 	struct path root, pwd;
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_fs *darwin;
+#endif
 } __randomize_layout;
 
 extern struct kmem_cache *fs_cachep;

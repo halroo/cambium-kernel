@@ -2,6 +2,8 @@
 #include "virtgpu_drv.h"
 
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/iosys-map.h>
 
 static DEFINE_MUTEX(map_lock);
 
@@ -21,16 +23,117 @@ static void virtio_gpu_vram_free(struct drm_gem_object *obj)
 			virtio_gpu_cmd_unmap(vgdev, bo);
 
 		virtio_gpu_remove_from_restore_list(bo);
-		virtio_gpu_cmd_unref_resource(vgdev, bo, false);
+		virtio_gpu_cmd_unref_resource(vgdev, bo);
 		virtio_gpu_notify(vgdev);
 		return;
 	}
 }
 
+static vm_fault_t virtio_gpu_vram_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct drm_gem_object *obj = vma->vm_private_data;
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
+	unsigned long base_pfn = vram->vram_node.start >> PAGE_SHIFT;
+	unsigned long npages = vram->vram_node.size >> PAGE_SHIFT;
+
+	if (vmf->pgoff >= npages)
+		return VM_FAULT_SIGBUS;
+	return vmf_insert_pfn(vma, vmf->address, base_pfn + vmf->pgoff);
+}
+
+#ifdef CONFIG_HAVE_IOREMAP_PROT
+static int virtio_gpu_vram_access(struct vm_area_struct *vma, unsigned long addr,
+				void *buf, int len, int write)
+{
+	struct follow_pfnmap_args args = { .vma = vma, .address = addr };
+	bool writing = write & FOLL_WRITE;
+	unsigned int flags = FAULT_FLAG_REMOTE;
+	vm_fault_t fault;
+	int ret;
+
+	if (len <= 0 || addr < vma->vm_start || addr >= vma->vm_end ||
+	    !(vma->vm_flags & (writing ? VM_WRITE : VM_MAYREAD)))
+		return -EFAULT;
+
+	ret = generic_access_phys(vma, addr, buf, len, write);
+	if (ret != -EINVAL)
+		return ret;
+	if (!follow_pfnmap_start(&args)) {
+		follow_pfnmap_end(&args);
+		return generic_access_phys(vma, addr, buf, len, write);
+	}
+
+	/* A live mapping can fault its PFN back in after its PTEs were zapped. */
+	if (writing)
+		flags |= FAULT_FLAG_WRITE;
+	fault = handle_mm_fault(vma, addr, flags, NULL);
+	if (fault & VM_FAULT_OOM)
+		return -ENOMEM;
+	if (fault & VM_FAULT_ERROR)
+		return -EFAULT;
+	return generic_access_phys(vma, addr, buf, len, write);
+}
+#endif
+
 static const struct vm_operations_struct virtio_gpu_vram_vm_ops = {
+	.fault = virtio_gpu_vram_fault,
 	.open = drm_gem_vm_open,
 	.close = drm_gem_vm_close,
+#ifdef CONFIG_HAVE_IOREMAP_PROT
+	.access = virtio_gpu_vram_access,
+#endif
 };
+
+static int virtio_gpu_vram_vmap(struct drm_gem_object *obj,
+				struct iosys_map *map)
+{
+	struct virtio_gpu_device *vgdev = obj->dev->dev_private;
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
+	void *vaddr;
+	int ret;
+
+	if (!(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE))
+		return -EINVAL;
+
+	ret = virtio_gpu_vram_map_deferred(vram);
+	if (ret)
+		return ret;
+	if (vram->map_state == STATE_INITIALIZING)
+		virtio_gpu_notify(vgdev);
+	wait_event(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING ||
+		   READ_ONCE(vgdev->vqs_released));
+	if (vram->map_state != STATE_OK)
+		return -EINVAL;
+
+	if (vram->map_info == VIRTIO_GPU_MAP_CACHE_UNCACHED) {
+		void __iomem *ioaddr = ioremap(vram->vram_node.start,
+					       vram->vram_node.size);
+		if (!ioaddr)
+			return -ENOMEM;
+		iosys_map_set_vaddr_iomem(map, ioaddr);
+		return 0;
+	}
+
+	vaddr = memremap(vram->vram_node.start, vram->vram_node.size,
+			 vram->map_info == VIRTIO_GPU_MAP_CACHE_WC ?
+			 MEMREMAP_WC : MEMREMAP_WB);
+	if (!vaddr)
+		return -ENOMEM;
+	iosys_map_set_vaddr(map, vaddr);
+	return 0;
+}
+
+static void virtio_gpu_vram_vunmap(struct drm_gem_object *obj,
+				   struct iosys_map *map)
+{
+	if (map->is_iomem)
+		iounmap(map->vaddr_iomem);
+	else
+		memunmap(map->vaddr);
+}
 
 static int virtio_gpu_vram_mmap(struct drm_gem_object *obj,
 				struct vm_area_struct *vma)
@@ -45,17 +148,20 @@ static int virtio_gpu_vram_mmap(struct drm_gem_object *obj,
 	if (!(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE))
 		return -EINVAL;
 
-	virtio_gpu_vram_map_deferred(vram);
+	ret = virtio_gpu_vram_map_deferred(vram);
+	if (ret)
+		return ret;
 
 	if (vram->map_state == STATE_INITIALIZING)
 		virtio_gpu_notify(vgdev);
 
-	wait_event(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING);
+	wait_event(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING ||
+		   READ_ONCE(vgdev->vqs_released));
 	if (vram->map_state != STATE_OK)
 		return -EINVAL;
 
 	vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
-	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND);
+	vm_flags_set(vma, VM_PFNMAP | VM_DONTEXPAND);
 	vma->vm_page_prot = vma_get_page_prot(vma);
 	vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
 	vma->vm_ops = &virtio_gpu_vram_vm_ops;
@@ -141,6 +247,8 @@ static const struct drm_gem_object_funcs virtio_gpu_vram_funcs = {
 	.close = virtio_gpu_gem_object_close,
 	.free = virtio_gpu_vram_free,
 	.mmap = virtio_gpu_vram_mmap,
+	.vmap = virtio_gpu_vram_vmap,
+	.vunmap = virtio_gpu_vram_vunmap,
 	.export = virtgpu_gem_prime_export,
 };
 
@@ -179,10 +287,8 @@ static int virtio_gpu_vram_map(struct virtio_gpu_object *bo)
 	offset = vram->vram_node.start - vgdev->host_visible_region.addr;
 
 	ret = virtio_gpu_cmd_map(vgdev, objs, offset);
-	if (ret) {
-		virtio_gpu_array_put_free(objs);
+	if (ret)
 		goto err_remove_node;
-	}
 
 	return 0;
 
@@ -222,13 +328,18 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 	if (ret)
 		goto err_release_obj;
 
-	virtio_gpu_cmd_resource_create_blob(vgdev, &vram->base, params, NULL,
-					    0);
+	ret = virtio_gpu_cmd_resource_create_blob(vgdev, &vram->base, params, NULL, 0);
+	if (ret) {
+		virtio_gpu_cleanup_object(&vram->base);
+		return ret;
+	}
+	vram->base.params = *params;
+	virtio_gpu_add_object_to_restore_list(vgdev, &vram->base);
 	if (!(params->blob_hints & DRM_VIRTGPU_BLOB_FLAG_HINT_DEFER_MAPPING)) {
 		if (params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE) {
 			ret = virtio_gpu_vram_map(&vram->base);
 			if (ret) {
-				virtio_gpu_vram_free(obj);
+				drm_gem_object_put(obj);
 				return ret;
 			}
 		}
@@ -243,13 +354,16 @@ err_release_obj:
 	return ret;
 }
 
-void virtio_gpu_vram_map_deferred(struct virtio_gpu_object_vram *vram)
+int virtio_gpu_vram_map_deferred(struct virtio_gpu_object_vram *vram)
 {
+	int ret = 0;
+
 	if (!(vram->base.blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE))
-		return;
+		return -EINVAL;
 
 	mutex_lock(&map_lock);
 	if (!drm_mm_node_allocated(&vram->vram_node))
-		virtio_gpu_vram_map(&vram->base);
+		ret = virtio_gpu_vram_map(&vram->base);
 	mutex_unlock(&map_lock);
+	return ret;
 }

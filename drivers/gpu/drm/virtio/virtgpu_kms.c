@@ -23,7 +23,6 @@
  * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
-#include <linux/suspend.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ring.h>
@@ -138,29 +137,18 @@ int virtio_gpu_find_vqs(struct virtio_gpu_device *vgdev)
 	return 0;
 }
 
-static int virtio_gpu_pm_notifier(struct notifier_block *nb, unsigned long mode,
-				  void *data)
+/* The transport reset ends device DMA before buffers and backing are reclaimed. */
+static void virtio_gpu_stop_queues(struct virtio_gpu_device *vgdev)
 {
-	struct virtio_gpu_device *vgdev = container_of(nb,
-						struct virtio_gpu_device,
-						pm_nb);
-
-	switch (mode) {
-	case PM_HIBERNATION_PREPARE:
-		if (vgdev->has_virgl_3d) {
-			DRM_ERROR("S4 not allowed when VIRGL is enabled\n");
-			return notifier_from_errno(-EPERM);
-		}
-
-		vgdev->hibernated = true;
-		break;
-
-	case PM_POST_HIBERNATION:
-		vgdev->hibernated = false;
-		break;
-	}
-
-	return NOTIFY_DONE;
+	virtio_gpu_release_vqs(vgdev->ddev);
+	cancel_work_sync(&vgdev->config_changed_work);
+	virtio_reset_device(vgdev->vdev);
+	virtio_synchronize_cbs(vgdev->vdev);
+	cancel_work_sync(&vgdev->ctrlq.dequeue_work);
+	cancel_work_sync(&vgdev->cursorq.dequeue_work);
+	virtio_gpu_reset_cleanup(vgdev, true);
+	virtio_gpu_reclaim_vbufs(vgdev);
+	flush_work(&vgdev->obj_free_work);
 }
 
 int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
@@ -199,6 +187,7 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	INIT_WORK(&vgdev->obj_free_work,
 		  virtio_gpu_array_put_free_work);
 	INIT_LIST_HEAD(&vgdev->obj_free_list);
+	INIT_LIST_HEAD(&vgdev->failed_unref);
 	spin_lock_init(&vgdev->obj_free_lock);
 	INIT_LIST_HEAD(&vgdev->obj_restore_list);
 	mutex_init(&vgdev->obj_restore_lock);
@@ -302,8 +291,10 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	if (vgdev->num_scanouts) {
 		if (vgdev->has_edid)
 			virtio_gpu_cmd_get_edids(vgdev);
-		virtio_gpu_cmd_get_display_info(vgdev);
+		ret = virtio_gpu_cmd_get_display_info(vgdev);
 		virtio_gpu_notify(vgdev);
+		if (ret)
+			goto err_reset_device;
 		if (!wait_event_timeout(vgdev->resp_wq,
 					!vgdev->display_info_pending,
 					5 * HZ)) {
@@ -313,15 +304,10 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 		}
 	}
 
-	vgdev->pm_nb.notifier_call = virtio_gpu_pm_notifier;
-	ret = register_pm_notifier(&vgdev->pm_nb);
-	if (ret)
-		goto err_reset_device;
-
 	return 0;
 
 err_reset_device:
-	virtio_reset_device(vgdev->vdev);
+	virtio_gpu_stop_queues(vgdev);
 	virtio_gpu_modeset_fini(vgdev);
 err_scanouts:
 	virtio_gpu_free_vbufs(vgdev);
@@ -346,15 +332,8 @@ void virtio_gpu_deinit(struct drm_device *dev)
 {
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
-	unregister_pm_notifier(&vgdev->pm_nb);
-	flush_work(&vgdev->obj_free_work);
-	flush_work(&vgdev->ctrlq.dequeue_work);
-	flush_work(&vgdev->cursorq.dequeue_work);
-	flush_work(&vgdev->config_changed_work);
-	virtio_reset_device(vgdev->vdev);
-	virtio_gpu_reclaim_vbufs(vgdev);
+	virtio_gpu_stop_queues(vgdev);
 	vgdev->vdev->config->del_vqs(vgdev->vdev);
-	mutex_destroy(&vgdev->obj_restore_lock);
 }
 
 void virtio_gpu_release(struct drm_device *dev)
@@ -365,6 +344,9 @@ void virtio_gpu_release(struct drm_device *dev)
 		return;
 
 	virtio_gpu_modeset_fini(vgdev);
+	mutex_destroy(&vgdev->obj_restore_lock);
+	ida_destroy(&vgdev->ctx_id_ida);
+	ida_destroy(&vgdev->resource_ida);
 	virtio_gpu_free_vbufs(vgdev);
 	virtio_gpu_cleanup_cap_cache(vgdev);
 
@@ -409,11 +391,15 @@ void virtio_gpu_driver_postclose(struct drm_device *dev, struct drm_file *file)
 		return;
 
 	if (vfpriv->context_created) {
-		virtio_gpu_cmd_context_destroy(vgdev, vfpriv->ctx_id);
+		/* Keep a host-owned ID reserved until final teardown on failure. */
+		if (virtio_gpu_cmd_context_destroy(vgdev, vfpriv->ctx_id))
+			goto free_priv;
+		atomic_dec(&vgdev->live_contexts);
 		virtio_gpu_notify(vgdev);
 	}
 
 	ida_free(&vgdev->ctx_id_ida, vfpriv->ctx_id - 1);
+free_priv:
 	mutex_destroy(&vfpriv->context_lock);
 	kfree(vfpriv);
 	file->driver_priv = NULL;

@@ -125,21 +125,19 @@ static void uprobe_warn(struct task_struct *t, const char *msg)
 }
 
 /*
- * valid_vma: Verify if the specified vma is an executable vma
- * Relax restrictions while unregistering: vm_flags might have
- * changed after breakpoint was inserted.
- *	- is_register: indicates if we are in register context.
- *	- Return 1 if the specified virtual address is in an
- *	  executable vma.
+ * Installing a breakpoint requires a private copy. Executable file mappings
+ * can lack VM_MAYWRITE when their maximum protection excludes writes.
+ * Allow VM_WRITE on removal since protection may have changed.
  */
 static bool valid_vma(struct vm_area_struct *vma, bool is_register)
 {
-	vm_flags_t flags = VM_HUGETLB | VM_MAYEXEC | VM_MAYSHARE;
+	const vm_flags_t required = VM_MAYEXEC | VM_MAYWRITE;
+	vm_flags_t flags = required | VM_HUGETLB | VM_MAYSHARE | VM_SHARED;
 
 	if (is_register)
 		flags |= VM_WRITE;
 
-	return vma->vm_file && (vma->vm_flags & flags) == VM_MAYEXEC;
+	return vma->vm_file && (vma->vm_flags & flags) == required;
 }
 
 static unsigned long offset_to_vaddr(struct vm_area_struct *vma, loff_t offset)

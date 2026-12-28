@@ -22,4 +22,14 @@ void drm_log_register(struct drm_device *dev);
 static inline void drm_log_register(struct drm_device *dev) {}
 #endif
 
+#ifdef CONFIG_DRM_CLIENT_MACHO
+int drm_macho_client_setup(struct drm_device *dev, const struct drm_format_info *format);
+#else
+static inline int drm_macho_client_setup(struct drm_device *dev,
+					 const struct drm_format_info *format)
+{
+	return 0;
+}
+#endif
+
 #endif

@@ -12,6 +12,7 @@
 
 #include <linux/audit.h>
 #include <linux/capability.h>
+#include <linux/darwin.h>
 #include <linux/mm.h>
 #include <linux/export.h>
 #include <linux/security.h>
@@ -262,6 +263,19 @@ error:
 	return ret;
 }
 
+static bool task_ns_capable(struct task_struct *task, struct user_namespace *ns,
+			    int cap, unsigned int opts)
+{
+	const struct cred *cred, *process;
+
+	guard(rcu)();
+	cred = __task_cred(task);
+	process = darwin_task_cred_rcu(task);
+	/* A remote task cannot act with a capability its process dropped. */
+	return !security_capable(cred, ns, cap, opts) &&
+	       (process == cred || !security_capable(process, ns, cap, opts));
+}
+
 /**
  * has_ns_capability - Does a task have a capability in a specific user ns
  * @t: The task in question
@@ -276,13 +290,7 @@ error:
 bool has_ns_capability(struct task_struct *t,
 		       struct user_namespace *ns, int cap)
 {
-	int ret;
-
-	rcu_read_lock();
-	ret = security_capable(__task_cred(t), ns, cap, CAP_OPT_NONE);
-	rcu_read_unlock();
-
-	return (ret == 0);
+	return task_ns_capable(t, ns, cap, CAP_OPT_NONE);
 }
 
 /**
@@ -301,13 +309,7 @@ bool has_ns_capability(struct task_struct *t,
 bool has_ns_capability_noaudit(struct task_struct *t,
 			       struct user_namespace *ns, int cap)
 {
-	int ret;
-
-	rcu_read_lock();
-	ret = security_capable(__task_cred(t), ns, cap, CAP_OPT_NOAUDIT);
-	rcu_read_unlock();
-
-	return (ret == 0);
+	return task_ns_capable(t, ns, cap, CAP_OPT_NOAUDIT);
 }
 
 /**

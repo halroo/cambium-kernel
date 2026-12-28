@@ -57,6 +57,8 @@
 #include <linux/task_io_accounting_ops.h>
 #include <linux/init.h>
 #include <linux/capability.h>
+#include <linux/darwin.h>
+#include <linux/darwin_proc.h>
 #include <linux/file.h>
 #include <linux/generic-radix-tree.h>
 #include <linux/string.h>
@@ -1877,7 +1879,7 @@ void task_dump_owner(struct task_struct *task, umode_t mode,
 
 	/* Default to the tasks effective ownership */
 	rcu_read_lock();
-	cred = __task_cred(task);
+	cred = darwin_task_cred_rcu(task);
 	uid = cred->euid;
 	gid = cred->egid;
 
@@ -3195,6 +3197,22 @@ static const struct file_operations proc_setgroups_operations = {
 };
 #endif /* CONFIG_USER_NS */
 
+#ifdef CONFIG_BINFMT_MACHO
+static int proc_pid_darwin_iosurface(struct seq_file *m, struct pid_namespace *ns,
+				     struct pid *pid, struct task_struct *task)
+{
+	struct darwin_surface_rights rights;
+	struct mm_struct *mm = mm_access(task, PTRACE_MODE_READ_FSCREDS);
+
+	if (IS_ERR(mm))
+		return PTR_ERR(mm);
+	rights = darwin_surface_rights_snapshot(mm);
+	mmput(mm);
+	seq_printf(m, "names=%u urefs=%llu\n", rights.names, rights.urefs);
+	return 0;
+}
+#endif
+
 static int proc_pid_personality(struct seq_file *m, struct pid_namespace *ns,
 				struct pid *pid, struct task_struct *task)
 {
@@ -3291,6 +3309,9 @@ static const struct pid_entry tgid_base_stuff[] = {
 	REG("environ",    S_IRUSR, proc_environ_operations),
 	REG("auxv",       S_IRUSR, proc_auxv_operations),
 	ONE("status",     S_IRUGO, proc_pid_status),
+#ifdef CONFIG_BINFMT_MACHO
+	ONE("darwin_iosurface", 0400, proc_pid_darwin_iosurface),
+#endif
 	ONE("personality", S_IRUSR, proc_pid_personality),
 	ONE("limits",	  S_IRUGO, proc_pid_limits),
 	REG("sched",      S_IRUGO|S_IWUSR, proc_pid_sched_operations),

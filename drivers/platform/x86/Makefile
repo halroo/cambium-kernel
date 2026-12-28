@@ -28,7 +28,9 @@ obj-y				+= amd/
 obj-$(CONFIG_ADV_SWBUTTON)	+= adv_swbutton.o
 
 # Apple
+obj-$(CONFIG_MACSMC_ACPI)	+= macsmc-acpi.o
 obj-$(CONFIG_APPLE_GMUX)	+= apple-gmux.o
+obj-$(CONFIG_APPLE_BCE)		+= apple-bce/
 
 # ASUS
 obj-$(CONFIG_ASUS_LAPTOP)	+= asus-laptop.o

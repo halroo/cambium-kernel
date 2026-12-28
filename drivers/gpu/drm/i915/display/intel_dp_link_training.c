@@ -570,6 +570,24 @@ static int intel_dp_init_lttpr_phys(struct intel_dp *intel_dp, const u8 dpcd[DP_
 		return lttpr_count;
 	}
 
+	if (lttpr_count > 0) {
+		for (int i = 0; i < lttpr_count; i++) {
+			u8 id[12] = {};
+
+			if (drm_dp_dpcd_read(&intel_dp->aux,
+					     DP_OUI_PHY_REPEATER(DP_PHY_LTTPR(i)),
+					     id, sizeof(id)) != sizeof(id) ||
+			    !memchr_inv(id, 0, sizeof(id))) {
+				lt_dbg(intel_dp, DP_PHY_LTTPR(i),
+				       "Unpopulated LTTPR identity descriptor, using transparent LT mode\n");
+				if (!intel_dp_lttpr_transparent_mode_enabled(intel_dp))
+					drm_dp_lttpr_set_transparent_mode(&intel_dp->aux, true);
+				intel_dp_set_lttpr_transparent_mode(intel_dp, true);
+				goto out_reset_lttpr_count;
+			}
+		}
+	}
+
 	ret = drm_dp_lttpr_init(&intel_dp->aux, lttpr_count);
 	if (ret) {
 		lt_dbg(intel_dp, DP_PHY_DPRX,
@@ -2013,8 +2031,15 @@ intel_dp_link_train_all_phys(struct intel_dp *intel_dp,
 		ret = intel_dp_link_train_phy(intel_dp, crtc_state, dp_phy);
 		intel_dp_disable_dpcd_training_pattern(intel_dp, dp_phy);
 
-		if (!ret)
+		if (!ret) {
+			lt_dbg(intel_dp, dp_phy,
+			       "Non-transparent LTTPR training failed, falling back to transparent LT mode\n");
+			drm_dp_lttpr_set_transparent_mode(&intel_dp->aux, true);
+			intel_dp_set_lttpr_transparent_mode(intel_dp, true);
+			intel_dp_reset_lttpr_count(intel_dp);
+			ret = true;
 			break;
+		}
 	}
 
 	if (ret)

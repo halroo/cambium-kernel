@@ -1097,6 +1097,19 @@ static inline pgoff_t linear_page_index(const struct vm_area_struct *vma,
 	return linear_page_delta(vma, address) + vma_start_pgoff(vma);
 }
 
+/*
+ * Lowering a private mapping's maximum protection can revoke VM_MAYWRITE
+ * without discarding its anonymous pages. They still participate in anon
+ * rmap and must be exclusive when pinned. This is not a write permission
+ * check: FOLL_FORCE and write faults still require a writable maximum.
+ */
+static inline bool vma_may_have_anon_pages(const struct vm_area_struct *vma)
+{
+	return vma_is_cow_mapping(vma) ||
+		(READ_ONCE(vma->anon_vma) &&
+		 !vma_test_any(vma, VMA_SHARED_BIT, VMA_MAYSHARE_BIT));
+}
+
 static inline pgoff_t __linear_anon_page_index(const struct vm_area_struct *vma,
 		const unsigned long address)
 {
@@ -1127,7 +1140,7 @@ static inline pgoff_t linear_anon_page_index(const struct vm_area_struct *vma,
 {
 	const pgoff_t pgoff = __linear_anon_page_index(vma, address);
 
-	VM_WARN_ON_ONCE(!vma_is_cow_mapping(vma));
+	VM_WARN_ON_ONCE(!vma_may_have_anon_pages(vma));
 	/* Account for MAP_PRIVATE-/dev/zero which is only semi-anonymous. */
 	if (vma_is_anonymous(vma) && !vma->vm_file)
 		VM_WARN_ON_ONCE(pgoff != linear_page_index(vma, address));

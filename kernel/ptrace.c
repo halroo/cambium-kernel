@@ -32,6 +32,7 @@
 #include <linux/cn_proc.h>
 #include <linux/compat.h>
 #include <linux/sched/signal.h>
+#include <linux/darwin.h>
 #include <linux/minmax.h>
 #include <linux/syscall_user_dispatch.h>
 
@@ -137,6 +138,7 @@ void __ptrace_unlink(struct task_struct *child)
 	const struct cred *old_cred;
 	BUG_ON(!child->ptrace);
 
+	darwin_ptrace_unlink(child);
 	clear_task_syscall_work(child, SYSCALL_TRACE);
 #if defined(CONFIG_GENERIC_ENTRY) || defined(TIF_SYSCALL_EMU)
 	clear_task_syscall_work(child, SYSCALL_EMU);
@@ -301,10 +303,17 @@ static bool task_still_dumpable(struct task_struct *task, unsigned int mode)
 	return ptrace_has_cap(exec_state->user_ns, mode);
 }
 
-/* Returns 0 on success, -errno on denial. */
-static int __ptrace_may_access(struct task_struct *task, unsigned int mode)
+static bool ptrace_ids_match(kuid_t uid, kgid_t gid, const struct cred *cred)
 {
-	const struct cred *cred = current_cred(), *tcred;
+	return uid_eq(uid, cred->euid) && uid_eq(uid, cred->suid) &&
+	       uid_eq(uid, cred->uid) && gid_eq(gid, cred->egid) &&
+	       gid_eq(gid, cred->sgid) && gid_eq(gid, cred->gid);
+}
+
+/* Returns 0 on success, -errno on denial. */
+int __ptrace_may_access(struct task_struct *task, unsigned int mode)
+{
+	const struct cred *cred = current_cred(), *tcred, *process;
 	kuid_t caller_uid;
 	kgid_t caller_gid;
 
@@ -342,12 +351,10 @@ static int __ptrace_may_access(struct task_struct *task, unsigned int mode)
 		caller_gid = cred->gid;
 	}
 	tcred = __task_cred(task);
-	if (uid_eq(caller_uid, tcred->euid) &&
-	    uid_eq(caller_uid, tcred->suid) &&
-	    uid_eq(caller_uid, tcred->uid)  &&
-	    gid_eq(caller_gid, tcred->egid) &&
-	    gid_eq(caller_gid, tcred->sgid) &&
-	    gid_eq(caller_gid, tcred->gid))
+	process = darwin_task_cred_rcu(task);
+	/* A sleeping thread may still be inside a call with older credentials. */
+	if (ptrace_ids_match(caller_uid, caller_gid, process) &&
+	    (process == tcred || ptrace_ids_match(caller_uid, caller_gid, tcred)))
 		goto ok;
 	if (ptrace_has_cap(tcred->user_ns, mode))
 		goto ok;
@@ -481,7 +488,7 @@ static int ptrace_attach(struct task_struct *task, long request,
 		scoped_guard (write_lock_irq, &tasklist_lock) {
 			if (unlikely(task->exit_state))
 				return -EPERM;
-			if (task->ptrace)
+			if (task->ptrace || darwin_ptrace_attach_blocked(task))
 				return -EPERM;
 
 			task->ptrace = flags;
@@ -560,7 +567,7 @@ static int ignoring_children(struct sighand_struct *sigh)
  * reap it now, in that case we must also wake up sub-threads sleeping in
  * do_wait().
  */
-static bool __ptrace_detach(struct task_struct *tracer, struct task_struct *p)
+bool __ptrace_detach(struct task_struct *tracer, struct task_struct *p)
 {
 	bool dead;
 
@@ -575,7 +582,7 @@ static bool __ptrace_detach(struct task_struct *tracer, struct task_struct *p)
 		if (!same_thread_group(p->real_parent, tracer))
 			dead = do_notify_parent(p, p->exit_signal);
 		else if (ignoring_children(tracer->sighand) ||
-			 p->signal->autoreap) {
+			 READ_ONCE(p->signal->autoreap)) {
 			__wake_up_parent(p, tracer);
 			dead = true;
 		}
@@ -622,6 +629,8 @@ void exit_ptrace(struct task_struct *tracer, struct list_head *dead)
 	struct task_struct *p, *n;
 
 	list_for_each_entry_safe(p, n, &tracer->ptraced, ptrace_entry) {
+		if (darwin_ptrace_reanchor_tracer(tracer, p))
+			continue;
 		if (unlikely(p->ptrace & PT_EXITKILL))
 			send_sig_info(SIGKILL, SEND_SIG_PRIV, p);
 

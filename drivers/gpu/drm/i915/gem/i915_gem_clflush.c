@@ -87,7 +87,9 @@ bool i915_gem_clflush_object(struct drm_i915_gem_object *obj,
 	 * anything not backed by physical memory we consider to be always
 	 * coherent and not need clflushing.
 	 */
-	if (!i915_gem_object_has_struct_page(obj)) {
+	if (!i915_gem_object_has_struct_page(obj) &&
+	    !(obj->base.import_attach &&
+	      obj->base.import_attach->dmabuf->ops->cpu_cached_sysmem)) {
 		obj->cache_dirty = false;
 		return false;
 	}

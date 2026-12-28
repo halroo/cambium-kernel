@@ -81,21 +81,15 @@ struct virtio_gpu_fence *virtio_gpu_fence_alloc(struct virtio_gpu_device *vgdev,
 	return fence;
 }
 
-void virtio_gpu_fence_emit(struct virtio_gpu_device *vgdev,
+void virtio_gpu_fence_prepare(struct virtio_gpu_device *vgdev,
 			  struct virtio_gpu_ctrl_hdr *cmd_hdr,
 			  struct virtio_gpu_fence *fence)
 {
 	struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
-	unsigned long irq_flags;
 
-	spin_lock_irqsave(&drv->lock, irq_flags);
+	/* ctrlq.qlock serializes sequence allocation and descriptor publication. */
+	lockdep_assert_held(&vgdev->ctrlq.qlock);
 	fence->fence_id = fence->f.seqno = ++drv->current_fence_id;
-	dma_fence_get(&fence->f);
-	list_add_tail(&fence->node, &drv->fences);
-	spin_unlock_irqrestore(&drv->lock, irq_flags);
-
-	trace_dma_fence_emit(&fence->f);
-
 	cmd_hdr->flags |= cpu_to_le32(VIRTIO_GPU_FLAG_FENCE);
 	cmd_hdr->fence_id = cpu_to_le64(fence->fence_id);
 
@@ -107,8 +101,21 @@ void virtio_gpu_fence_emit(struct virtio_gpu_device *vgdev,
 	}
 }
 
+/* Called with ctrlq.qlock held before dequeue can see this descriptor. */
+void virtio_gpu_fence_emit(struct virtio_gpu_fence *fence)
+{
+	struct virtio_gpu_fence_driver *drv = fence->drv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&drv->lock, flags);
+	dma_fence_get(&fence->f);
+	list_add_tail(&fence->node, &drv->fences);
+	spin_unlock_irqrestore(&drv->lock, flags);
+	trace_dma_fence_emit(&fence->f);
+}
+
 void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
-				    u64 fence_id)
+				    u64 fence_id, int error)
 {
 	struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
 	struct virtio_gpu_fence *signaled, *curr, *tmp;
@@ -144,6 +151,8 @@ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
 			dma_fence_put(&curr->f);
 		}
 
+		if (error)
+			dma_fence_set_error(&signaled->f, error);
 		dma_fence_signal_locked(&signaled->f);
 		if (signaled->e) {
 			drm_send_event(vgdev->ddev, &signaled->e->base);
@@ -155,4 +164,25 @@ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
 		break;
 	}
 	spin_unlock_irqrestore(&drv->lock, irq_flags);
+}
+
+/* No completion can arrive for an outstanding descriptor after device reset. */
+void virtio_gpu_fence_cancel_all(struct virtio_gpu_device *vgdev)
+{
+	struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
+	struct virtio_gpu_fence *fence, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&drv->lock, flags);
+	list_for_each_entry_safe(fence, tmp, &drv->fences, node) {
+		list_del(&fence->node);
+		dma_fence_set_error(&fence->f, -ENODEV);
+		dma_fence_signal_locked(&fence->f);
+		if (fence->e) {
+			drm_event_cancel_free(vgdev->ddev, &fence->e->base);
+			fence->e = NULL;
+		}
+		dma_fence_put(&fence->f);
+	}
+	spin_unlock_irqrestore(&drv->lock, flags);
 }

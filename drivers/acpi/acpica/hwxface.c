@@ -36,6 +36,12 @@ acpi_status acpi_reset(void)
 
 	ACPI_FUNCTION_TRACE(acpi_reset);
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		ACPI_WARNING((AE_INFO,
+			      "baremetal-hw-guard: blocked acpi_reset()"));
+		return_ACPI_STATUS(AE_SUPPORT);
+	}
+
 	reset_reg = &acpi_gbl_FADT.reset_register;
 
 	/* Check if the reset register is supported */

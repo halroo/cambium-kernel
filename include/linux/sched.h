@@ -64,6 +64,7 @@ struct bpf_run_ctx;
 struct bpf_net_context;
 struct capture_control;
 struct cfs_rq;
+struct darwin_task;
 struct fs_struct;
 struct io_context;
 struct io_uring_task;
@@ -856,6 +857,9 @@ struct task_struct {
 	/* Per task flags (PF_*), defined further below: */
 	unsigned int			flags;
 	unsigned int			ptrace;
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_task		*darwin;
+#endif
 
 #ifdef CONFIG_MEM_ALLOC_PROFILING
 	struct alloc_tag		*alloc_tag;

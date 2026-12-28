@@ -21,6 +21,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/byteorder/generic.h>
 #include <linux/hwmon.h>
 #include <linux/math64.h>
 #include <linux/mfd/macsmc.h>
@@ -143,7 +144,7 @@ static int macsmc_hwmon_read_ioft_scaled(struct apple_smc *smc, smc_key key,
 static int macsmc_hwmon_read_f32_scaled(struct apple_smc *smc, smc_key key,
 					long *p, int scale)
 {
-	u32 fval;
+	u32 fval, raw_exp;
 	u64 val;
 	int ret, exp;
 
@@ -151,8 +152,16 @@ static int macsmc_hwmon_read_f32_scaled(struct apple_smc *smc, smc_key key,
 	if (ret < 0)
 		return ret;
 
+	raw_exp = (fval >> 23) & 0xff;
+	if (raw_exp == 0xff)
+		return -ERANGE;
+	if (raw_exp == 0) {
+		*p = 0;
+		return 0;
+	}
+
 	val = ((u64)((fval & FLT_MANT_MASK) | BIT(23)));
-	exp = ((fval >> 23) & 0xff) - FLT_EXP_BIAS - FLT_MANT_BIAS;
+	exp = (int)raw_exp - FLT_EXP_BIAS - FLT_MANT_BIAS;
 
 	/* We never have negatively scaled SMC floats */
 	val *= scale;
@@ -183,6 +192,62 @@ static int macsmc_hwmon_read_f32_scaled(struct apple_smc *smc, smc_key key,
 	return 0;
 }
 
+static int macsmc_hwmon_hex_nibble(u8 c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return 10 + (c - 'a');
+	if (c >= 'A' && c <= 'F')
+		return 10 + (c - 'A');
+	return -1;
+}
+
+static bool macsmc_hwmon_decode_sp_type(const struct apple_smc_key_info *info,
+					int *frac_bits)
+{
+	int ibits, fbits;
+
+	if (info->size != sizeof(__be16) || (info->type_code >> 16) != 0x7370)
+		return false;
+	ibits = macsmc_hwmon_hex_nibble((info->type_code >> 8) & 0xff);
+	fbits = macsmc_hwmon_hex_nibble(info->type_code & 0xff);
+	if (ibits < 0 || fbits < 0 || ibits + fbits != 15)
+		return false;
+	if (frac_bits)
+		*frac_bits = fbits;
+	return true;
+}
+
+static bool macsmc_hwmon_decode_fp_type(const struct apple_smc_key_info *info,
+					int *frac_bits)
+{
+	int ibits, fbits;
+
+	if (info->size != sizeof(__be16) || (info->type_code >> 16) != 0x6670)
+		return false;
+	ibits = macsmc_hwmon_hex_nibble((info->type_code >> 8) & 0xff);
+	fbits = macsmc_hwmon_hex_nibble(info->type_code & 0xff);
+	if (ibits < 0 || fbits < 0 || ibits + fbits != 16)
+		return false;
+	if (frac_bits)
+		*frac_bits = fbits;
+	return true;
+}
+
+static bool macsmc_hwmon_type_supported(const struct apple_smc_key_info *info)
+{
+	switch (info->type_code) {
+	case __SMC_KEY('f', 'l', 't', ' '):
+		return info->size == sizeof(u32);
+	case __SMC_KEY('i', 'o', 'f', 't'):
+		return info->size == sizeof(u64);
+	default:
+		return macsmc_hwmon_decode_sp_type(info, NULL) ||
+		       macsmc_hwmon_decode_fp_type(info, NULL);
+	}
+}
+
 /*
  * The SMC has keys of multiple types, denoted by a FourCC of the same format
  * as the key ID. We don't know what data type a key encodes until we poke at it.
@@ -191,7 +256,7 @@ static int macsmc_hwmon_read_key(struct apple_smc *smc,
 				 struct macsmc_hwmon_sensor *sensor, int scale,
 				 long *val)
 {
-	int ret;
+	int ret, fbits;
 
 	switch (sensor->info.type_code) {
 	/* 32-bit IEEE 754 float */
@@ -222,6 +287,42 @@ static int macsmc_hwmon_read_key(struct apple_smc *smc,
 		break;
 	}
 	default:
+		/* 16-bit big-endian signed fixed-point (sp78, sp87, sp96, ...) */
+		if (macsmc_hwmon_decode_sp_type(&sensor->info, &fbits)) {
+			__be16 raw;
+			s16 sval;
+			s64 scaled;
+
+			ret = apple_smc_read(smc, sensor->macsmc_key,
+					     &raw, sizeof(raw));
+			if (ret < 0)
+				return ret;
+			if (ret != sizeof(raw))
+				return -EINVAL;
+
+			sval = (s16)be16_to_cpu(raw);
+			scaled = div_s64((s64)sval * scale, 1 << fbits);
+			*val = clamp_t(s64, scaled, LONG_MIN, LONG_MAX);
+			break;
+		}
+		/* 16-bit big-endian unsigned fixed-point (fpe2, fp88, ...) */
+		if (macsmc_hwmon_decode_fp_type(&sensor->info, &fbits)) {
+			__be16 raw;
+			u16 uval;
+			u64 scaled;
+
+			ret = apple_smc_read(smc, sensor->macsmc_key,
+					     &raw, sizeof(raw));
+			if (ret < 0)
+				return ret;
+			if (ret != sizeof(raw))
+				return -EINVAL;
+
+			uval = be16_to_cpu(raw);
+			scaled = ((u64)uval * scale) >> fbits;
+			*val = scaled > LONG_MAX ? LONG_MAX : (long)scaled;
+			break;
+		}
 		return -EOPNOTSUPP;
 	}
 
@@ -771,18 +872,165 @@ static int macsmc_hwmon_create_infos(struct macsmc_hwmon *hwmon)
 	return 0;
 }
 
+struct macsmc_acpi_sensor_desc {
+	const char *key;
+	const char *label;
+};
+
+static const struct macsmc_acpi_sensor_desc macsmc_acpi_temp_candidates[] = {
+	{ "TC0P", "CPU Proximity" },
+	{ "TC0E", "CPU PECI 0" },
+	{ "TC0F", "CPU PECI 1" },
+	{ "TC0D", "CPU Die" },
+	{ "TG0P", "GPU Proximity" },
+	{ "Tp0P", "Power Proximity" },
+	{ "Ts0P", "Palm Rest" },
+};
+
+static const struct macsmc_acpi_sensor_desc macsmc_acpi_power_candidates[] = {
+	{ "PSTR", "System Total Power" },
+	{ "PC0C", "CPU Core Power" },
+	{ "PCPG", "CPU Graphics Power" },
+	{ "PCPC", "CPU Package Power" },
+};
+
+#define MACSMC_ACPI_MAX_FANS	8
+
+static bool macsmc_hwmon_probe_acpi_key(struct device *dev,
+					struct apple_smc *smc,
+					const char *key, const char *label,
+					int scale, long min_val, long max_val,
+					struct macsmc_hwmon_sensor *sensor)
+{
+	struct macsmc_hwmon_sensor tmp = {};
+	long val = 0;
+
+	if (!apple_smc_key_exists(smc, _SMC_KEY(key)))
+		return false;
+	if (macsmc_hwmon_parse_key(dev, smc, &tmp, key))
+		return false;
+	if (!macsmc_hwmon_type_supported(&tmp.info))
+		return false;
+	if (macsmc_hwmon_read_key(smc, &tmp, scale, &val))
+		return false;
+	if (val < min_val || val > max_val)
+		return false;
+
+	if (label)
+		strscpy_pad(tmp.label, label, sizeof(tmp.label));
+	*sensor = tmp;
+	return true;
+}
+
+/*
+ * Dynamic SMC key discovery for ACPI / x86_64 T2 Macs without Device Tree.
+ * Fan mode keys (F*Md / FS! ) and target keys (F*Tg) are intentionally left
+ * unbound so T2 fans remain strictly under hardware automatic thermal control.
+ */
+static int macsmc_hwmon_populate_acpi_sensors(struct macsmc_hwmon *hwmon)
+{
+	struct macsmc_hwmon_sensor *temps;
+	struct macsmc_hwmon_sensor *powers;
+	struct macsmc_hwmon_fan *fans;
+	u8 fan_limit = 2;
+	u8 fnum = 0;
+	size_t i;
+
+	temps = devm_kcalloc(hwmon->dev,
+			     ARRAY_SIZE(macsmc_acpi_temp_candidates),
+			     sizeof(*temps), GFP_KERNEL);
+	if (!temps)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(macsmc_acpi_temp_candidates); i++) {
+		const struct macsmc_acpi_sensor_desc *d =
+			&macsmc_acpi_temp_candidates[i];
+		struct macsmc_hwmon_sensor *s = &temps[hwmon->temp.count];
+
+		if (macsmc_hwmon_probe_acpi_key(hwmon->dev, hwmon->smc,
+						d->key, d->label, 1000,
+						-50000, 200000, s)) {
+			s->attrs = HWMON_T_INPUT | HWMON_T_LABEL;
+			hwmon->temp.count++;
+		}
+	}
+	if (hwmon->temp.count)
+		hwmon->temp.sensors = temps;
+
+	powers = devm_kcalloc(hwmon->dev,
+			      ARRAY_SIZE(macsmc_acpi_power_candidates),
+			      sizeof(*powers), GFP_KERNEL);
+	if (!powers)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(macsmc_acpi_power_candidates); i++) {
+		const struct macsmc_acpi_sensor_desc *d =
+			&macsmc_acpi_power_candidates[i];
+		struct macsmc_hwmon_sensor *s = &powers[hwmon->power.count];
+
+		if (macsmc_hwmon_probe_acpi_key(hwmon->dev, hwmon->smc,
+						d->key, d->label, 1000000,
+						0, LONG_MAX, s)) {
+			s->attrs = HWMON_P_INPUT | HWMON_P_LABEL;
+			hwmon->power.count++;
+		}
+	}
+	if (hwmon->power.count)
+		hwmon->power.sensors = powers;
+
+	if (apple_smc_key_exists(hwmon->smc, SMC_KEY(FNum)) &&
+	    apple_smc_read_u8(hwmon->smc, SMC_KEY(FNum), &fnum) == 0)
+		fan_limit = min_t(u8, fnum, MACSMC_ACPI_MAX_FANS);
+
+	if (fan_limit) {
+		fans = devm_kcalloc(hwmon->dev, fan_limit,
+				    sizeof(*fans), GFP_KERNEL);
+		if (!fans)
+			return -ENOMEM;
+
+		for (i = 0; i < fan_limit; i++) {
+			struct macsmc_hwmon_fan *fan = &fans[hwmon->fan.count];
+			char key_ac[5], key_mn[5], key_mx[5];
+
+			scnprintf(key_ac, sizeof(key_ac), "F%zuAc", i);
+			if (!macsmc_hwmon_probe_acpi_key(hwmon->dev, hwmon->smc,
+							 key_ac, NULL, 1,
+							 0, 20000, &fan->now))
+				continue;
+
+			fan->attrs = HWMON_F_INPUT | HWMON_F_LABEL;
+			scnprintf(fan->label, sizeof(fan->label),
+				  "Fan %zu", i + 1);
+
+			scnprintf(key_mn, sizeof(key_mn), "F%zuMn", i);
+			if (macsmc_hwmon_probe_acpi_key(hwmon->dev, hwmon->smc,
+							key_mn, NULL, 1,
+							0, 20000, &fan->min))
+				fan->attrs |= HWMON_F_MIN;
+
+			scnprintf(key_mx, sizeof(key_mx), "F%zuMx", i);
+			if (macsmc_hwmon_probe_acpi_key(hwmon->dev, hwmon->smc,
+							key_mx, NULL, 1,
+							0, 20000, &fan->max))
+				fan->attrs |= HWMON_F_MAX;
+
+			fan->manual = false;
+			hwmon->fan.count++;
+		}
+		if (hwmon->fan.count)
+			hwmon->fan.fans = fans;
+	}
+
+	return 0;
+}
+
 static int macsmc_hwmon_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_hwmon *hwmon;
 	int ret;
 
-	/*
-	 * The MFD driver will try to probe us unconditionally. Some devices
-	 * with the SMC do not have hwmon capabilities. Only probe if we have
-	 * a hwmon node.
-	 */
-	if (!pdev->dev.of_node)
+	if (!smc)
 		return -ENODEV;
 
 	hwmon = devm_kzalloc(&pdev->dev, sizeof(*hwmon),
@@ -793,7 +1041,10 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	hwmon->dev = &pdev->dev;
 	hwmon->smc = smc;
 
-	ret = macsmc_hwmon_populate_sensors(hwmon, hwmon->dev->of_node);
+	if (hwmon->dev->of_node)
+		ret = macsmc_hwmon_populate_sensors(hwmon, hwmon->dev->of_node);
+	else
+		ret = macsmc_hwmon_populate_acpi_sensors(hwmon);
 	if (ret) {
 		dev_err(hwmon->dev, "Could not parse sensors\n");
 		return ret;
@@ -802,8 +1053,12 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	if (!hwmon->curr.count && !hwmon->fan.count &&
 	    !hwmon->power.count && !hwmon->temp.count &&
 	    !hwmon->volt.count) {
-		dev_err(hwmon->dev,
-			"No valid sensors found of any supported type\n");
+		if (hwmon->dev->of_node)
+			dev_err(hwmon->dev,
+				"No valid sensors found of any supported type\n");
+		else
+			dev_dbg(hwmon->dev,
+				"No supported ACPI SMC hwmon sensors present\n");
 		return -ENODEV;
 	}
 

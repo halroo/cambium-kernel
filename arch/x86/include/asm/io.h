@@ -271,6 +271,10 @@ static inline type in##bwl##_p(u16 port)				\
 									\
 static inline void outs##bwl(u16 port, const void *addr, unsigned long count) \
 {									\
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) &&		\
+	    (port == 0xcf9 || port == 0x64 ||				\
+	     (sizeof(type) == 2 && port == 0xcf8)))			\
+		return;							\
 	if (cc_platform_has(CC_ATTR_GUEST_UNROLL_STRING_IO)) {		\
 		type *value = (type *)addr;				\
 		while (count) {						\

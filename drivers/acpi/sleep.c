@@ -50,6 +50,8 @@ static void acpi_sleep_tts_switch(u32 acpi_state)
 static int tts_notify_reboot(struct notifier_block *this,
 			unsigned long code, void *x)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return NOTIFY_DONE;
 	acpi_sleep_tts_switch(ACPI_STATE_S5);
 	return NOTIFY_DONE;
 }
@@ -1084,6 +1086,8 @@ static inline void acpi_sleep_hibernate_setup(void) {}
 
 static int acpi_power_off_prepare(struct sys_off_data *data)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return NOTIFY_DONE;
 	/* Prepare to power off the system */
 	acpi_sleep_prepare(ACPI_STATE_S5);
 	acpi_disable_all_gpes();
@@ -1093,6 +1097,8 @@ static int acpi_power_off_prepare(struct sys_off_data *data)
 
 static int acpi_power_off(struct sys_off_data *data)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return NOTIFY_DONE;
 	/* acpi_sleep_prepare(ACPI_STATE_S5) should have already been called */
 	pr_debug("%s called\n", __func__);
 	local_irq_disable();
@@ -1114,7 +1120,8 @@ int __init acpi_sleep_init(void)
 	acpi_sleep_suspend_setup();
 	acpi_sleep_hibernate_setup();
 
-	if (acpi_sleep_state_supported(ACPI_STATE_S5)) {
+	if (!IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) &&
+	    acpi_sleep_state_supported(ACPI_STATE_S5)) {
 		sleep_states[ACPI_STATE_S5] = 1;
 
 		register_sys_off_handler(SYS_OFF_MODE_POWER_OFF_PREPARE,

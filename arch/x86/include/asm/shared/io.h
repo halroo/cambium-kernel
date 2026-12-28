@@ -4,13 +4,37 @@
 
 #include <linux/types.h>
 
-#define BUILDIO(bwl, bw, type)						\
-static __always_inline void __out##bwl(type value, u16 port)		\
-{									\
-	asm volatile("out" #bwl " %" #bw "0, %w1"			\
-		     : : "a"(value), "Nd"(port));			\
-}									\
-									\
+static __always_inline void __outb(u8 value, u16 port)
+{
+#ifdef CONFIG_DARWIN_BAREMETAL_NO_POWEROFF
+	if (port == 0xcf9 || (port == 0x64 && value == 0xfe))
+		return;
+#endif
+	asm volatile("outb %b0, %w1"
+		     : : "a"(value), "Nd"(port));
+}
+
+static __always_inline void __outw(u16 value, u16 port)
+{
+#ifdef CONFIG_DARWIN_BAREMETAL_NO_POWEROFF
+	if (port == 0xcf8 || port == 0xcf9)
+		return;
+#endif
+	asm volatile("outw %w0, %w1"
+		     : : "a"(value), "Nd"(port));
+}
+
+static __always_inline void __outl(u32 value, u16 port)
+{
+#ifdef CONFIG_DARWIN_BAREMETAL_NO_POWEROFF
+	if (port == 0xcf9)
+		return;
+#endif
+	asm volatile("outl %0, %w1"
+		     : : "a"(value), "Nd"(port));
+}
+
+#define BUILDIO_IN(bwl, bw, type)					\
 static __always_inline type __in##bwl(u16 port)				\
 {									\
 	type value;							\
@@ -19,10 +43,10 @@ static __always_inline type __in##bwl(u16 port)				\
 	return value;							\
 }
 
-BUILDIO(b, b, u8)
-BUILDIO(w, w, u16)
-BUILDIO(l,  , u32)
-#undef BUILDIO
+BUILDIO_IN(b, b, u8)
+BUILDIO_IN(w, w, u16)
+BUILDIO_IN(l,  , u32)
+#undef BUILDIO_IN
 
 #define inb __inb
 #define inw __inw

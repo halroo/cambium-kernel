@@ -17,6 +17,7 @@
 #include <linux/proc_ns.h>
 #include <linux/nstree.h>
 #include <linux/sched/task.h>
+#include <linux/darwin.h>
 
 #include "util.h"
 
@@ -154,6 +155,7 @@ static void free_ipc_ns(struct ipc_namespace *ns)
 	 * after making the mount point inaccessible to new accesses.
 	 */
 	mntput(ns->mq_mnt);
+	darwin_sem_purge_namespace(ns->ns.ns_id);
 	sem_exit_ns(ns);
 	msg_exit_ns(ns);
 	shm_exit_ns(ns);

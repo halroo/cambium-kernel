@@ -39,11 +39,13 @@
 				    VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE)
 
 /* Must be called with &virtio_gpu_fpriv.struct_mutex held. */
-static void virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
+static int virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_fpriv *vfpriv)
 {
+	int ret;
+
 	if (vfpriv->explicit_debug_name) {
-		virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
+		ret = virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
 					      vfpriv->context_init,
 					      strlen(vfpriv->debug_name),
 					      vfpriv->debug_name);
@@ -51,27 +53,29 @@ static void virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
 		char dbgname[TASK_COMM_LEN];
 
 		get_task_comm(dbgname, current);
-		virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
+		ret = virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
 					      vfpriv->context_init, strlen(dbgname),
 					      dbgname);
 	}
 
+	if (ret)
+		return ret;
+	atomic_inc(&vgdev->live_contexts);
 	vfpriv->context_created = true;
+	return 0;
 }
 
-void virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file)
+int virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file)
 {
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_fpriv *vfpriv = file->driver_priv;
+	int ret = 0;
 
 	mutex_lock(&vfpriv->context_lock);
-	if (vfpriv->context_created)
-		goto out_unlock;
-
-	virtio_gpu_create_context_locked(vgdev, vfpriv);
-
-out_unlock:
+	if (!vfpriv->context_created)
+		ret = virtio_gpu_create_context_locked(vgdev, vfpriv);
 	mutex_unlock(&vfpriv->context_lock);
+	return ret;
 }
 
 static int virtio_gpu_map_ioctl(struct drm_device *dev, void *data,
@@ -144,7 +148,9 @@ static int virtio_gpu_resource_create_ioctl(struct drm_device *dev, void *data,
 	struct virtio_gpu_object_params params = { 0 };
 
 	if (vgdev->has_virgl_3d) {
-		virtio_gpu_create_context(dev, file);
+		ret = virtio_gpu_create_context(dev, file);
+		if (ret)
+			return ret;
 		params.virgl = true;
 		params.target = rc->target;
 		params.bind = rc->bind;
@@ -241,7 +247,9 @@ static int virtio_gpu_transfer_from_host_ioctl(struct drm_device *dev,
 	if (vgdev->has_virgl_3d == false)
 		return -ENOSYS;
 
-	virtio_gpu_create_context(dev, file);
+	ret = virtio_gpu_create_context(dev, file);
+	if (ret)
+		return ret;
 	objs = virtio_gpu_array_from_handles(file, &args->bo_handle, 1);
 	if (objs == NULL)
 		return -ENOENT;
@@ -288,12 +296,12 @@ static int virtio_gpu_transfer_from_host_ioctl(struct drm_device *dev,
 		goto err_unlock;
 	}
 
-	virtio_gpu_cmd_transfer_from_host_3d
+	ret = virtio_gpu_cmd_transfer_from_host_3d
 		(vgdev, vfpriv->ctx_id, offset, args->level, args->stride,
 		 args->layer_stride, &args->box, objs, fence);
 	dma_fence_put(&fence->f);
 	virtio_gpu_notify(vgdev);
-	return 0;
+	return ret;
 
 err_unlock:
 	virtio_gpu_array_unlock_resv(objs);
@@ -325,12 +333,14 @@ static int virtio_gpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
 	}
 
 	if (!vgdev->has_virgl_3d) {
-		virtio_gpu_cmd_transfer_to_host_2d
+		ret = virtio_gpu_cmd_transfer_to_host_2d
 			(vgdev, offset,
 			 args->box.w, args->box.h, args->box.x, args->box.y,
 			 objs, NULL);
 	} else {
-		virtio_gpu_create_context(dev, file);
+		ret = virtio_gpu_create_context(dev, file);
+		if (ret)
+			goto err_put_free;
 
 		if (!bo->host3d_blob && (args->stride || args->layer_stride)) {
 			ret = -EINVAL;
@@ -369,7 +379,7 @@ static int virtio_gpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
 		if (!fence)
 			goto err_unlock;
 
-		virtio_gpu_cmd_transfer_to_host_3d
+		ret = virtio_gpu_cmd_transfer_to_host_3d
 			(vgdev,
 			 vfpriv ? vfpriv->ctx_id : 0, offset, args->level,
 			 args->stride, args->layer_stride, &args->box, objs,
@@ -377,7 +387,7 @@ static int virtio_gpu_transfer_to_host_ioctl(struct drm_device *dev, void *data,
 		dma_fence_put(&fence->f);
 	}
 	virtio_gpu_notify(vgdev);
-	return 0;
+	return ret;
 
 err_unlock:
 	virtio_gpu_array_unlock_resv(objs);
@@ -473,6 +483,10 @@ copy_exit:
 	if (!ret)
 		return -EBUSY;
 
+	ret = atomic_read(&cache_ent->is_valid);
+	if (ret < 0)
+		return ret;
+
 	/* is_valid check must proceed before copy of the cache entry. */
 	smp_rmb();
 
@@ -565,8 +579,11 @@ static int virtio_gpu_resource_create_blob_ioctl(struct drm_device *dev,
 			&guest_blob, &host3d_blob))
 		return -EINVAL;
 
-	if (vgdev->has_virgl_3d)
-		virtio_gpu_create_context(dev, file);
+	if (vgdev->has_virgl_3d) {
+		ret = virtio_gpu_create_context(dev, file);
+		if (ret)
+			return ret;
+	}
 
 	if (rc_blob->cmd_size) {
 		void *buf;
@@ -577,8 +594,10 @@ static int virtio_gpu_resource_create_blob_ioctl(struct drm_device *dev,
 		if (IS_ERR(buf))
 			return PTR_ERR(buf);
 
-		virtio_gpu_cmd_submit(vgdev, buf, rc_blob->cmd_size,
+		ret = virtio_gpu_cmd_submit(vgdev, buf, rc_blob->cmd_size,
 				      vfpriv->ctx_id, NULL, NULL);
+		if (ret)
+			return ret;
 	}
 
 	if (guest_blob)
@@ -738,7 +757,7 @@ static int virtio_gpu_context_init_ioctl(struct drm_device *dev,
 		}
 	}
 
-	virtio_gpu_create_context_locked(vgdev, vfpriv);
+	ret = virtio_gpu_create_context_locked(vgdev, vfpriv);
 	virtio_gpu_notify(vgdev);
 
 out_unlock:

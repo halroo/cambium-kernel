@@ -93,8 +93,13 @@ static void __i915_gem_object_flush_for_display(struct drm_i915_gem_object *obj)
 	/*
 	 * We manually flush the CPU domain so that we can override and
 	 * force the flush for the display, and perform it asyncrhonously.
+	 * External LLC-cached sysmem dma-bufs may be dirtied via another
+	 * importer's PPGTT mapping without setting cache_dirty on this proxy.
 	 */
 	flush_write_domain(obj, ~I915_GEM_DOMAIN_CPU);
+	if (obj->base.import_attach &&
+	    obj->base.import_attach->dmabuf->ops->cpu_cached_sysmem)
+		obj->cache_dirty = true;
 	if (obj->cache_dirty)
 		i915_gem_clflush_object(obj, I915_CLFLUSH_FORCE);
 	obj->write_domain = 0;

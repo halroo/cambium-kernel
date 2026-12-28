@@ -15,6 +15,9 @@ void efi_reboot(enum reboot_mode reboot_mode, const char *__unused)
 	const char *str[] = { "cold", "warm", "shutdown", "platform" };
 	int efi_mode, cap_reset_mode;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return;
+
 	if (!efi_rt_services_supported(EFI_RT_SUPPORTED_RESET_SYSTEM))
 		return;
 
@@ -53,6 +56,8 @@ bool __weak efi_poweroff_required(void)
 
 static int efi_power_off(struct sys_off_data *data)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return NOTIFY_DONE;
 	efi.reset_system(EFI_RESET_SHUTDOWN, EFI_SUCCESS, 0, NULL);
 
 	return NOTIFY_DONE;

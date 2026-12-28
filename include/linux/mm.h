@@ -355,6 +355,13 @@ enum {
 	DECLARE_VMA_BIT(UFFD_MINOR, 41),
 	DECLARE_VMA_BIT(SEALED, 42),
 	DECLARE_VMA_BIT(UFFD_RWP, 43),
+#ifdef CONFIG_BINFMT_MACHO
+	DECLARE_VMA_BIT(MACHO_JIT, 44),
+	DECLARE_VMA_BIT(MACHO_RESILIENT_CODESIGN, 45),
+	DECLARE_VMA_BIT(MACHO_PERMANENT, 46),
+	DECLARE_VMA_BIT(MACHO_SHARED_PMD, 47),
+	DECLARE_VMA_BIT(MACHO_UNIXLIB, 48),
+#endif
 	/* Flags that reuse flags above. */
 	DECLARE_VMA_BIT_ALIAS(PKEY_BIT0, HIGH_ARCH_0),
 	DECLARE_VMA_BIT_ALIAS(PKEY_BIT1, HIGH_ARCH_1),
@@ -536,6 +543,20 @@ enum {
 #define VM_ALLOW_ANY_UNCACHED	VM_NONE
 #define VM_SEALED		VM_NONE
 #endif
+#if defined(CONFIG_64BIT) && defined(CONFIG_BINFMT_MACHO)
+#define VM_MACHO_PERMANENT	INIT_VM_FLAG(MACHO_PERMANENT)
+#define VM_MACHO_SHARED_PMD	INIT_VM_FLAG(MACHO_SHARED_PMD)
+#define VM_MACHO_UNIXLIB	INIT_VM_FLAG(MACHO_UNIXLIB)
+#else
+#define VM_MACHO_PERMANENT	VM_NONE
+#define VM_MACHO_SHARED_PMD	VM_NONE
+#define VM_MACHO_UNIXLIB	VM_NONE
+#endif
+
+static inline bool vma_is_macho_permanent(const struct vm_area_struct *vma)
+{
+	return (vma->vm_flags & VM_MACHO_PERMANENT) != 0;
+}
 #if defined(CONFIG_64BIT) || defined(CONFIG_PPC32)
 #define VM_DROPPABLE		INIT_VM_FLAG(DROPPABLE)
 #define VMA_DROPPABLE		mk_vma_flags(VMA_DROPPABLE_BIT)
@@ -3462,18 +3483,26 @@ static inline unsigned long get_mm_counter_sum(struct mm_struct *mm, int member)
 
 void mm_trace_rss_stat(struct mm_struct *mm, int member);
 
+#ifdef CONFIG_BINFMT_MACHO
+void __darwin_mm_charge_anon(struct mm_struct *mm);
+bool __darwin_mm_borrows_shared_pmd(const struct mm_struct *mm);
+bool __darwin_mm_is_shared_submap(const struct mm_struct *mm);
+#endif
+
 static inline void add_mm_counter(struct mm_struct *mm, int member, long value)
 {
 	percpu_counter_add(&mm->rss_stat[member], value);
-
+#ifdef CONFIG_BINFMT_MACHO
+	if (member == MM_ANONPAGES && value > 0 &&
+	    unlikely(READ_ONCE(mm->darwin)))
+		__darwin_mm_charge_anon(mm);
+#endif
 	mm_trace_rss_stat(mm, member);
 }
 
 static inline void inc_mm_counter(struct mm_struct *mm, int member)
 {
-	percpu_counter_inc(&mm->rss_stat[member]);
-
-	mm_trace_rss_stat(mm, member);
+	add_mm_counter(mm, member, 1);
 }
 
 static inline void dec_mm_counter(struct mm_struct *mm, int member)
@@ -3904,6 +3933,83 @@ static inline bool ptlock_init(struct ptdesc *ptdesc) { return true; }
 static inline void ptlock_free(struct ptdesc *ptdesc) {}
 #endif /* defined(CONFIG_SPLIT_PTE_PTLOCKS) */
 
+#define PT_TYPE_MACHO_SHARED		0x00000001U
+#define MACHO_SHARED_REGION_START_ADDR	0x7ff800000000UL
+#define MACHO_SHARED_REGION_END_ADDR	0x7ffffe000000UL
+
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+static inline bool ptdesc_is_macho_shared(const struct ptdesc *ptdesc)
+{
+	return READ_ONCE(ptdesc->__page_type) ==
+		(((unsigned int)PGTY_table << 24) | PT_TYPE_MACHO_SHARED);
+}
+
+static inline bool pmd_is_macho_shared_borrow(const struct mm_struct *mm, pmd_t pmd)
+{
+	return unlikely(mm && READ_ONCE(mm->darwin) &&
+			__darwin_mm_borrows_shared_pmd(mm)) &&
+		pmd_present(pmd) && !pmd_leaf(pmd) && !pmd_bad(pmd) &&
+		ptdesc_is_macho_shared(page_ptdesc(pmd_page(pmd)));
+}
+
+static inline bool pmd_is_macho_shared_borrow_addr(const struct mm_struct *mm,
+						   unsigned long addr, pmd_t pmd)
+{
+	return unlikely(addr >= MACHO_SHARED_REGION_START_ADDR &&
+			addr < MACHO_SHARED_REGION_END_ADDR) &&
+		pmd_is_macho_shared_borrow(mm, pmd);
+}
+
+static inline bool macho_shared_pmd_has_borrowers(pmd_t pmd)
+{
+	return pmd_present(pmd) && !pmd_leaf(pmd) && !pmd_bad(pmd) &&
+		atomic_read(&page_ptdesc(pmd_page(pmd))->pt_macho_borrowers) > 0;
+}
+
+static inline void macho_borrow_pmd_get(struct page *pgt_page)
+{
+	atomic_inc(&page_ptdesc(pgt_page)->pt_macho_borrowers);
+}
+
+static inline void macho_borrow_pmd_clear(pmd_t *pmd)
+{
+	struct page *pgt_page = pmd_page(*pmd);
+
+	pmd_clear(pmd);
+	WARN_ON_ONCE(atomic_dec_return(&page_ptdesc(pgt_page)->pt_macho_borrowers) < 0);
+}
+#else
+static inline bool ptdesc_is_macho_shared(const struct ptdesc *ptdesc)
+{
+	return false;
+}
+
+static inline bool pmd_is_macho_shared_borrow(const struct mm_struct *mm, pmd_t pmd)
+{
+	return false;
+}
+
+static inline bool pmd_is_macho_shared_borrow_addr(const struct mm_struct *mm,
+						   unsigned long addr, pmd_t pmd)
+{
+	return false;
+}
+
+static inline bool macho_shared_pmd_has_borrowers(pmd_t pmd)
+{
+	return false;
+}
+
+static inline void macho_borrow_pmd_get(struct page *pgt_page)
+{
+}
+
+static inline void macho_borrow_pmd_clear(pmd_t *pmd)
+{
+	pmd_clear(pmd);
+}
+#endif
+
 static inline void __pagetable_ctor(struct ptdesc *ptdesc)
 {
 	struct folio *folio = ptdesc_folio(ptdesc);
@@ -3917,6 +4023,10 @@ static inline void pagetable_dtor(struct ptdesc *ptdesc)
 	struct folio *folio = ptdesc_folio(ptdesc);
 
 	ptlock_free(ptdesc);
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+	if ((READ_ONCE(ptdesc->__page_type) >> 24) == PGTY_table)
+		WRITE_ONCE(ptdesc->__page_type, ptdesc->__page_type & ~PT_TYPE_MACHO_SHARED);
+#endif
 	__folio_clear_pgtable(folio);
 	lruvec_stat_sub_folio(folio, NR_PAGETABLE);
 }
@@ -3933,6 +4043,13 @@ static inline bool pagetable_pte_ctor(struct mm_struct *mm,
 	if (mm != &init_mm && !ptlock_init(ptdesc))
 		return false;
 	__pagetable_ctor(ptdesc);
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+	if (unlikely(mm && READ_ONCE(mm->darwin) &&
+		     __darwin_mm_is_shared_submap(mm))) {
+		atomic_set(&ptdesc->pt_macho_borrowers, 0);
+		WRITE_ONCE(ptdesc->__page_type, ptdesc->__page_type | PT_TYPE_MACHO_SHARED);
+	}
+#endif
 	return true;
 }
 

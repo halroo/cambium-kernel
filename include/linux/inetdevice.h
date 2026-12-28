@@ -185,6 +185,8 @@ static inline struct net_device *ip_dev_find(struct net *net, __be32 addr)
 
 int inet_addr_onlink(struct in_device *in_dev, __be32 a, __be32 b);
 int devinet_ioctl(struct net *net, unsigned int cmd, struct ifreq *);
+int inet_kernel_del_ifa(struct net *net, struct net_device *dev,
+			__be32 local_addr);
 #ifdef CONFIG_INET
 int inet_gifconf(struct net_device *dev, char __user *buf, int len, int size);
 #else

@@ -20,6 +20,7 @@
 #include <linux/export.h>
 #include <linux/fsnotify.h>
 #include <linux/audit.h>
+#include <linux/darwin.h>
 #include <linux/vmalloc.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/rhashtable.h>
@@ -122,7 +123,7 @@ static inline int xattr_permission_error(int mask)
  * Check permissions for extended attribute access.  This is a bit complicated
  * because different namespaces have very different rules.
  */
-static int
+int
 xattr_permission(struct mnt_idmap *idmap, struct inode *inode,
 		 const char *name, int mask)
 {
@@ -170,6 +171,15 @@ xattr_permission(struct mnt_idmap *idmap, struct inode *inode,
 			return -EPERM;
 		case S_IFSOCK:
 			break;
+		case S_IFLNK:
+			if (IS_ENABLED(CONFIG_BINFMT_MACHO) &&
+			    str_has_prefix(name, "user.darwin.")) {
+				if ((mask & MAY_WRITE) &&
+				    !inode_owner_or_capable(idmap, inode))
+					return -EPERM;
+				return 0;
+			}
+			return xattr_permission_error(mask);
 		default:
 			return xattr_permission_error(mask);
 		}
@@ -213,6 +223,7 @@ __vfs_setxattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (is_posix_acl_xattr(name))
 		return -EOPNOTSUPP;
 
+	darwin_xattr_cs_invalidate(inode, name);
 	handler = xattr_resolve_name(inode, &name);
 	if (IS_ERR(handler))
 		return PTR_ERR(handler);
@@ -536,6 +547,7 @@ __vfs_removexattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (is_posix_acl_xattr(name))
 		return -EOPNOTSUPP;
 
+	darwin_xattr_cs_invalidate(inode, name);
 	handler = xattr_resolve_name(inode, &name);
 	if (IS_ERR(handler))
 		return PTR_ERR(handler);
@@ -665,12 +677,31 @@ static int do_setxattr(struct mnt_idmap *idmap, struct dentry *dentry,
 
 int file_setxattr(struct file *f, struct kernel_xattr_ctx *ctx)
 {
-	int error = mnt_want_write_file(f);
+	int error = security_path_setxattr(&f->f_path, ctx->kname->name,
+					   ctx->kvalue, ctx->size, ctx->flags);
 
+	if (error)
+		return error;
+	error = mnt_want_write_file(f);
 	if (!error) {
 		audit_file(f);
 		error = do_setxattr(file_mnt_idmap(f), f->f_path.dentry, ctx);
 		mnt_drop_write_file(f);
+	}
+	return error;
+}
+
+int path_setxattr(const struct path *path, struct kernel_xattr_ctx *ctx)
+{
+	int error = security_path_setxattr(path, ctx->kname->name,
+					   ctx->kvalue, ctx->size, ctx->flags);
+
+	if (!error) {
+		error = mnt_want_write(path->mnt);
+		if (!error) {
+			error = do_setxattr(mnt_idmap(path->mnt), path->dentry, ctx);
+			mnt_drop_write(path->mnt);
+		}
 	}
 	return error;
 }
@@ -685,11 +716,7 @@ retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
 	if (error)
 		return error;
-	error = mnt_want_write(path.mnt);
-	if (!error) {
-		error = do_setxattr(mnt_idmap(path.mnt), path.dentry, ctx);
-		mnt_drop_write(path.mnt);
-	}
+	error = path_setxattr(&path, ctx);
 	path_put(&path);
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
@@ -821,8 +848,21 @@ do_getxattr(struct mnt_idmap *idmap, struct dentry *d,
 
 ssize_t file_getxattr(struct file *f, struct kernel_xattr_ctx *ctx)
 {
+	ssize_t error = security_path_getxattr(&f->f_path, ctx->kname->name);
+
+	if (error)
+		return error;
 	audit_file(f);
 	return do_getxattr(file_mnt_idmap(f), f->f_path.dentry, ctx);
+}
+
+ssize_t path_getxattr(const struct path *path, struct kernel_xattr_ctx *ctx)
+{
+	ssize_t error = security_path_getxattr(path, ctx->kname->name);
+
+	if (!error)
+		error = do_getxattr(mnt_idmap(path->mnt), path->dentry, ctx);
+	return error;
 }
 
 ssize_t filename_getxattr(int dfd, struct filename *filename,
@@ -834,7 +874,7 @@ retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
 	if (error)
 		return error;
-	error = do_getxattr(mnt_idmap(path.mnt), path.dentry, ctx);
+	error = path_getxattr(&path, ctx);
 	path_put(&path);
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
@@ -956,6 +996,10 @@ listxattr(struct dentry *d, char __user *list, size_t size)
 static
 ssize_t file_listxattr(struct file *f, char __user *list, size_t size)
 {
+	ssize_t error = security_path_listxattr(&f->f_path);
+
+	if (error)
+		return error;
 	audit_file(f);
 	return listxattr(f->f_path.dentry, list, size);
 }
@@ -971,7 +1015,9 @@ retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
 	if (error)
 		return error;
-	error = listxattr(path.dentry, list, size);
+	error = security_path_listxattr(&path);
+	if (!error)
+		error = listxattr(path.dentry, list, size);
 	path_put(&path);
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
@@ -1036,10 +1082,13 @@ removexattr(struct mnt_idmap *idmap, struct dentry *d, const char *name)
 	return vfs_removexattr(idmap, d, name);
 }
 
-static int file_removexattr(struct file *f, struct xattr_name *kname)
+int file_removexattr(struct file *f, struct xattr_name *kname)
 {
-	int error = mnt_want_write_file(f);
+	int error = security_path_removexattr(&f->f_path, kname->name);
 
+	if (error)
+		return error;
+	error = mnt_want_write_file(f);
 	if (!error) {
 		audit_file(f);
 		error = removexattr(file_mnt_idmap(f),
@@ -1049,8 +1098,22 @@ static int file_removexattr(struct file *f, struct xattr_name *kname)
 	return error;
 }
 
-static int filename_removexattr(int dfd, struct filename *filename,
-				unsigned int lookup_flags, struct xattr_name *kname)
+int path_removexattr(const struct path *path, struct xattr_name *kname)
+{
+	int error = security_path_removexattr(path, kname->name);
+
+	if (!error) {
+		error = mnt_want_write(path->mnt);
+		if (!error) {
+			error = removexattr(mnt_idmap(path->mnt), path->dentry, kname->name);
+			mnt_drop_write(path->mnt);
+		}
+	}
+	return error;
+}
+
+int filename_removexattr(int dfd, struct filename *filename,
+			 unsigned int lookup_flags, struct xattr_name *kname)
 {
 	struct path path;
 	int error;
@@ -1059,11 +1122,7 @@ retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
 	if (error)
 		return error;
-	error = mnt_want_write(path.mnt);
-	if (!error) {
-		error = removexattr(mnt_idmap(path.mnt), path.dentry, kname->name);
-		mnt_drop_write(path.mnt);
-	}
+	error = path_removexattr(&path, kname);
 	path_put(&path);
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;

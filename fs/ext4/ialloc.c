@@ -23,6 +23,7 @@
 #include <linux/bitops.h>
 #include <linux/blkdev.h>
 #include <linux/cred.h>
+#include <linux/darwin.h>
 
 #include <asm/byteorder.h>
 
@@ -952,6 +953,7 @@ struct inode *__ext4_new_inode(struct mnt_idmap *idmap,
 	ext4_group_t flex_group;
 	struct ext4_group_info *grp = NULL;
 	bool encrypt = false;
+	u32 inherited_bsd_flags = 0;
 
 	/* Cannot create files in a deleted directory */
 	if (!dir || !dir->i_nlink)
@@ -1005,6 +1007,19 @@ struct inode *__ext4_new_inode(struct mnt_idmap *idmap,
 	if (err)
 		goto out;
 
+	/*
+	 * XNU inherits these two metadata bits at vnode creation. Do not
+	 * copy unrelated flags or allow chflags to change a restricted bit.
+	 */
+	if ((sb->s_iflags & SB_I_MACHO_BSD_FLAGS) &&
+	    !(i_flags & EXT4_EA_INODE_FL) &&
+	    (S_ISREG(mode) || S_ISDIR(mode) || S_ISLNK(mode))) {
+		err = ext4_macho_get_bsd_flags(dir, &inherited_bsd_flags);
+		if (err)
+			goto out;
+		inherited_bsd_flags &= DARWIN_SF_RESTRICTED | DARWIN_UF_DATAVAULT;
+	}
+
 	if (!handle && sbi->s_journal && !(i_flags & EXT4_EA_INODE_FL)) {
 		ret2 = ext4_xattr_credits_for_new_inode(dir, mode, encrypt);
 		if (ret2 < 0) {
@@ -1012,6 +1027,9 @@ struct inode *__ext4_new_inode(struct mnt_idmap *idmap,
 			goto out;
 		}
 		nblocks += ret2;
+		if (inherited_bsd_flags)
+			nblocks += __ext4_xattr_set_credits(sb, NULL, NULL,
+							    sizeof(__le32), true);
 	}
 
 	if (!goal)
@@ -1312,6 +1330,10 @@ got:
 	    !(ei->i_flags & EXT4_ENCRYPT_FL) &&
 	    (!(ei->i_flags & (EXT4_DAX_FL|EXT4_EA_INODE_FL)) || S_ISDIR(mode)))
 		ext4_set_inode_state(inode, EXT4_STATE_MAY_INLINE_DATA);
+#ifdef CONFIG_BINFMT_MACHO
+	ext4_set_inode_state(inode, EXT4_STATE_MACHO_NO_USER_XATTR);
+	ext4_set_inode_state(inode, EXT4_STATE_MACHO_NO_ANY_XATTR);
+#endif
 	ret = inode;
 	err = dquot_alloc_inode(inode);
 	if (err)
@@ -1336,6 +1358,17 @@ got:
 		err = ext4_init_security(handle, inode, dir, qstr);
 		if (err)
 			goto fail_free_drop;
+
+		if (inherited_bsd_flags) {
+			__le32 stored = cpu_to_le32(inherited_bsd_flags);
+
+			err = ext4_xattr_set_handle(handle, inode,
+						    EXT4_XATTR_INDEX_TRUSTED,
+						    MACHO_BSD_FLAGS_XATTR_NAME,
+						    &stored, sizeof(stored), XATTR_CREATE);
+			if (err)
+				goto fail_free_drop;
+		}
 	}
 
 	if (ext4_has_feature_extents(sb)) {

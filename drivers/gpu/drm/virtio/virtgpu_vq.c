@@ -94,6 +94,8 @@ virtio_gpu_panic_get_vbuf(struct virtio_gpu_device *vgdev, int size)
 	struct virtio_gpu_vbuffer *vbuf;
 
 	vbuf = kmem_cache_zalloc(vgdev->vbufs, GFP_ATOMIC);
+	if (!vbuf)
+		return NULL;
 
 	vbuf->buf = (void *)vbuf + sizeof(*vbuf);
 	vbuf->size = size;
@@ -163,7 +165,7 @@ static void *virtio_gpu_panic_alloc_cmd_resp(struct virtio_gpu_device *vgdev,
 
 	vbuf = virtio_gpu_panic_get_vbuf(vgdev, cmd_size);
 	*vbuffer_p = vbuf;
-	return (struct virtio_gpu_command *)vbuf->buf;
+	return vbuf ? vbuf->buf : NULL;
 }
 
 static void *virtio_gpu_alloc_cmd_resp(struct virtio_gpu_device *vgdev,
@@ -292,6 +294,7 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 			if (le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
 				struct virtio_gpu_ctrl_hdr *cmd;
 
+				atomic_inc(&vgdev->ctrlq_errors);
 				cmd = virtio_gpu_vbuf_ctrl_hdr(entry);
 				DRM_ERROR_RATELIMITED("response 0x%x (command 0x%x)\n",
 						      le32_to_cpu(resp->type),
@@ -301,7 +304,8 @@ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
 		}
 		if (resp->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE)) {
 			fence_id = le64_to_cpu(resp->fence_id);
-			virtio_gpu_fence_event_process(vgdev, fence_id);
+			virtio_gpu_fence_event_process(vgdev, fence_id,
+				le32_to_cpu(resp->type) >= VIRTIO_GPU_RESP_ERR_UNSPEC ? -EIO : 0);
 		}
 		if (entry->resp_cb)
 			entry->resp_cb(vgdev, entry);
@@ -398,10 +402,15 @@ static int virtio_gpu_panic_queue_ctrl_sgs(struct virtio_gpu_device *vgdev,
 		elemcnt = 1;
 
 	if (vq->num_free < elemcnt)
-		return -ENOMEM;
-
-	ret = virtqueue_add_sgs(vq, sgs, outcnt, incnt, vbuf, GFP_ATOMIC);
-	WARN_ON(ret);
+		ret = -ENOSPC;
+	else
+		ret = virtqueue_add_sgs(vq, sgs, outcnt, incnt, vbuf, GFP_ATOMIC);
+	if (ret) {
+		/* The active framebuffer still owns the panic transfer object. */
+		virtio_gpu_array_put_free(vbuf->objs);
+		free_vbuf(vgdev, vbuf);
+		return ret;
+	}
 
 	vbuf->seqno = ++vgdev->ctrlq.seqno;
 	trace_virtio_gpu_cmd_queue(vq, virtio_gpu_vbuf_ctrl_hdr(vbuf), vbuf->seqno);
@@ -435,33 +444,48 @@ static int virtio_gpu_queue_ctrl_sgs(struct virtio_gpu_device *vgdev,
 {
 	struct virtqueue *vq = vgdev->ctrlq.vq;
 	int ret, idx;
+	long timeout = 5 * HZ;
 
-	if (!drm_dev_enter(vgdev->ddev, &idx)) {
-		if (fence && vbuf->objs)
-			virtio_gpu_array_unlock_resv(vbuf->objs);
-		free_vbuf(vgdev, vbuf);
+	if (!drm_dev_enter(vgdev->ddev, &idx))
 		return -ENODEV;
-	}
 
 	if (vgdev->has_indirect)
 		elemcnt = 1;
 
 again:
 	spin_lock(&vgdev->ctrlq.qlock);
+	if (unlikely(READ_ONCE(vgdev->vqs_released))) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 
 	if (vq->num_free < elemcnt) {
 		spin_unlock(&vgdev->ctrlq.qlock);
+		if (elemcnt > virtqueue_get_vring_size(vq)) {
+			drm_dev_exit(idx);
+			return -EMSGSIZE;
+		}
 		virtio_gpu_notify(vgdev);
-		wait_event(vgdev->ctrlq.ack_queue,
-			   vq->num_free >= elemcnt || vgdev->vqs_released);
+		if (virtio_gpu_vbuf_ctrl_hdr(vbuf)->type ==
+		    cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING) ||
+		    virtio_gpu_vbuf_ctrl_hdr(vbuf)->type ==
+		    cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_UNREF)) {
+			timeout = wait_event_timeout(vgdev->ctrlq.ack_queue,
+					vq->num_free >= elemcnt || vgdev->vqs_released,
+					timeout);
+			if (!timeout) {
+				drm_dev_exit(idx);
+				return -ETIMEDOUT;
+			}
+		} else {
+			wait_event(vgdev->ctrlq.ack_queue,
+				   vq->num_free >= elemcnt || vgdev->vqs_released);
+		}
 		/*
 		 * Set by virtio_gpu_release_vqs() to unblock
 		 * synchronize_srcu() wait in drm_dev_unplug().
 		 */
 		if (vgdev->vqs_released) {
-			if (fence && vbuf->objs)
-				virtio_gpu_array_unlock_resv(vbuf->objs);
-			free_vbuf(vgdev, vbuf);
 			drm_dev_exit(idx);
 			return -ENODEV;
 		}
@@ -471,27 +495,31 @@ again:
 	/* now that the position of the vbuf in the virtqueue is known, we can
 	 * finally set the fence id
 	 */
+	if (fence)
+		virtio_gpu_fence_prepare(vgdev, virtio_gpu_vbuf_ctrl_hdr(vbuf),
+					 fence);
+
+	ret = virtqueue_add_sgs(vq, sgs, outcnt, incnt, vbuf, GFP_ATOMIC);
+	if (ret)
+		goto unlock;
+
 	if (fence) {
-		virtio_gpu_fence_emit(vgdev, virtio_gpu_vbuf_ctrl_hdr(vbuf),
-				      fence);
+		virtio_gpu_fence_emit(fence);
 		if (vbuf->objs) {
 			virtio_gpu_array_add_fence(vbuf->objs, &fence->f);
 			virtio_gpu_array_unlock_resv(vbuf->objs);
 		}
 	}
 
-	ret = virtqueue_add_sgs(vq, sgs, outcnt, incnt, vbuf, GFP_ATOMIC);
-	WARN_ON(ret);
-
 	vbuf->seqno = ++vgdev->ctrlq.seqno;
 	trace_virtio_gpu_cmd_queue(vq, virtio_gpu_vbuf_ctrl_hdr(vbuf), vbuf->seqno);
 
 	atomic_inc(&vgdev->pending_commands);
 
+unlock:
 	spin_unlock(&vgdev->ctrlq.qlock);
-
 	drm_dev_exit(idx);
-	return 0;
+	return ret;
 }
 
 /* For drm_panic */
@@ -542,9 +570,8 @@ static int virtio_gpu_queue_fenced_ctrl_buffer(struct virtio_gpu_device *vgdev,
 			sgt = vmalloc_to_sgt(vbuf->data_buf, vbuf->data_size,
 					     &sg_ents);
 			if (!sgt) {
-				if (fence && vbuf->objs)
-					virtio_gpu_array_unlock_resv(vbuf->objs);
-				return -ENOMEM;
+				ret = -ENOMEM;
+				goto fail;
 			}
 
 			elemcnt += sg_ents;
@@ -572,6 +599,28 @@ static int virtio_gpu_queue_fenced_ctrl_buffer(struct virtio_gpu_device *vgdev,
 		sg_free_table(sgt);
 		kfree(sgt);
 	}
+	if (!ret)
+		return 0;
+fail:
+	atomic_inc(&vgdev->ctrlq_errors);
+	drm_err_ratelimited(vgdev->ddev, "failed to queue control command 0x%x: %d\n",
+			    le32_to_cpu(virtio_gpu_vbuf_ctrl_hdr(vbuf)->type), ret);
+	if (vbuf->sync_for_cpu) {
+		struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(vbuf->objs->objs[0]);
+
+		/* No device transfer was started; give the mapping back to the CPU. */
+		dma_sync_sgtable_for_cpu(vgdev->vdev->dev.parent, bo->base.sgt,
+					DMA_FROM_DEVICE);
+		smp_store_release(&bo->from_host_pending, false);
+	}
+	if (fence) {
+		dma_fence_set_error(&fence->f, ret);
+		dma_fence_signal(&fence->f);
+		if (vbuf->objs)
+			virtio_gpu_array_unlock_resv(vbuf->objs);
+	}
+	virtio_gpu_array_put_free(vbuf->objs);
+	free_vbuf(vgdev, vbuf);
 	return ret;
 }
 
@@ -631,7 +680,10 @@ static void virtio_gpu_queue_cursor(struct virtio_gpu_device *vgdev,
 
 	spin_lock(&vgdev->cursorq.qlock);
 retry:
-	ret = virtqueue_add_sgs(vq, sgs, outcnt, 0, vbuf, GFP_ATOMIC);
+	if (unlikely(READ_ONCE(vgdev->vqs_released)))
+		ret = -ENODEV;
+	else
+		ret = virtqueue_add_sgs(vq, sgs, outcnt, 0, vbuf, GFP_ATOMIC);
 	if (ret == -ENOSPC) {
 		spin_unlock(&vgdev->cursorq.qlock);
 		wait_event(vgdev->cursorq.ack_queue,
@@ -644,6 +696,12 @@ retry:
 		}
 		spin_lock(&vgdev->cursorq.qlock);
 		goto retry;
+	} else if (ret) {
+		spin_unlock(&vgdev->cursorq.qlock);
+		drm_err_ratelimited(vgdev->ddev, "failed to queue cursor update: %d\n", ret);
+		free_vbuf(vgdev, vbuf);
+		drm_dev_exit(idx);
+		return;
 	} else {
 		vbuf->seqno = ++vgdev->cursorq.seqno;
 		trace_virtio_gpu_cmd_queue(vq,
@@ -666,7 +724,7 @@ retry:
  */
 
 /* create a basic resource */
-void virtio_gpu_cmd_create_resource(struct virtio_gpu_device *vgdev,
+int virtio_gpu_cmd_create_resource(struct virtio_gpu_device *vgdev,
 				    struct virtio_gpu_object *bo,
 				    struct virtio_gpu_object_params *params,
 				    struct virtio_gpu_object_array *objs,
@@ -674,6 +732,7 @@ void virtio_gpu_cmd_create_resource(struct virtio_gpu_device *vgdev,
 {
 	struct virtio_gpu_resource_create_2d *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
+	int ret;
 
 	cmd_p = virtio_gpu_alloc_cmd(vgdev, &vbuf, sizeof(*cmd_p));
 	memset(cmd_p, 0, sizeof(*cmd_p));
@@ -685,36 +744,38 @@ void virtio_gpu_cmd_create_resource(struct virtio_gpu_device *vgdev,
 	cmd_p->width = cpu_to_le32(params->width);
 	cmd_p->height = cpu_to_le32(params->height);
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	ret = virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	if (ret)
+		return ret;
 	bo->created = true;
+	return 0;
 }
 
 static void virtio_gpu_cmd_unref_cb(struct virtio_gpu_device *vgdev,
 				    struct virtio_gpu_vbuffer *vbuf)
 {
+	struct virtio_gpu_ctrl_hdr *resp = (void *)vbuf->resp_buf;
 	struct virtio_gpu_object *bo;
 
 	bo = vbuf->resp_cb_data;
 	vbuf->resp_cb_data = NULL;
 
-	virtio_gpu_cleanup_object(bo);
+	if (resp->type == cpu_to_le32(VIRTIO_GPU_RESP_OK_NODATA) ||
+	    resp->type == cpu_to_le32(VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID))
+		virtio_gpu_cleanup_object(bo);
+	else
+		virtio_gpu_defer_unref(bo);
 }
 
 void virtio_gpu_cmd_unref_resource(struct virtio_gpu_device *vgdev,
-				   struct virtio_gpu_object *bo,
-				   bool no_cb)
+				   struct virtio_gpu_object *bo)
 {
 	struct virtio_gpu_resource_unref *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
 	int ret;
 
-	if (no_cb) {
-		cmd_p = virtio_gpu_alloc_cmd_cb(vgdev, &vbuf, sizeof(*cmd_p),
-						NULL);
-	} else {
-		cmd_p = virtio_gpu_alloc_cmd_cb(vgdev, &vbuf, sizeof(*cmd_p),
-						virtio_gpu_cmd_unref_cb);
-	}
+	cmd_p = virtio_gpu_alloc_cmd_cb(vgdev, &vbuf, sizeof(*cmd_p),
+					virtio_gpu_cmd_unref_cb);
 
 	memset(cmd_p, 0, sizeof(*cmd_p));
 
@@ -724,7 +785,7 @@ void virtio_gpu_cmd_unref_resource(struct virtio_gpu_device *vgdev,
 	vbuf->resp_cb_data = bo;
 	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 	if (ret < 0)
-		virtio_gpu_cleanup_object(bo);
+		virtio_gpu_defer_unref(bo);
 }
 
 void virtio_gpu_cmd_set_scanout(struct virtio_gpu_device *vgdev,
@@ -759,6 +820,8 @@ void virtio_gpu_panic_cmd_resource_flush(struct virtio_gpu_device *vgdev,
 	struct virtio_gpu_vbuffer *vbuf;
 
 	cmd_p = virtio_gpu_panic_alloc_cmd_resp(vgdev, &vbuf, sizeof(*cmd_p));
+	if (!cmd_p)
+		return;
 	memset(cmd_p, 0, sizeof(*cmd_p));
 	vbuf->objs = NULL;
 
@@ -813,6 +876,10 @@ int virtio_gpu_panic_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev,
 					    bo->base.sgt, DMA_TO_DEVICE);
 
 	cmd_p = virtio_gpu_panic_alloc_cmd_resp(vgdev, &vbuf, sizeof(*cmd_p));
+	if (!cmd_p) {
+		virtio_gpu_array_put_free(objs);
+		return -ENOMEM;
+	}
 	memset(cmd_p, 0, sizeof(*cmd_p));
 	vbuf->objs = objs;
 
@@ -827,7 +894,7 @@ int virtio_gpu_panic_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev,
 	return virtio_gpu_panic_queue_ctrl_buffer(vgdev, vbuf);
 }
 
-void virtio_gpu_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev,
+int virtio_gpu_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev,
 					uint64_t offset,
 					uint32_t width, uint32_t height,
 					uint32_t x, uint32_t y,
@@ -855,10 +922,10 @@ void virtio_gpu_cmd_transfer_to_host_2d(struct virtio_gpu_device *vgdev,
 	cmd_p->r.x = cpu_to_le32(x);
 	cmd_p->r.y = cpu_to_le32(y);
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	return virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
 }
 
-static void
+static int
 virtio_gpu_cmd_resource_attach_backing(struct virtio_gpu_device *vgdev,
 				       uint32_t resource_id,
 				       struct virtio_gpu_mem_entry *ents,
@@ -878,10 +945,10 @@ virtio_gpu_cmd_resource_attach_backing(struct virtio_gpu_device *vgdev,
 	vbuf->data_buf = ents;
 	vbuf->data_size = sizeof(*ents) * nents;
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	return virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
 }
 
-static void
+static int
 virtio_gpu_cmd_resource_detach_backing(struct virtio_gpu_device *vgdev,
 				       uint32_t resource_id,
 				       struct virtio_gpu_fence *fence)
@@ -895,7 +962,7 @@ virtio_gpu_cmd_resource_detach_backing(struct virtio_gpu_device *vgdev,
 	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING);
 	cmd_p->resource_id = cpu_to_le32(resource_id);
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	return virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
 }
 
 static void virtio_gpu_cmd_get_display_info_cb(struct virtio_gpu_device *vgdev,
@@ -1015,6 +1082,7 @@ int virtio_gpu_cmd_get_display_info(struct virtio_gpu_device *vgdev)
 	struct virtio_gpu_ctrl_hdr *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
 	void *resp_buf;
+	int ret;
 
 	resp_buf = kzalloc_obj(struct virtio_gpu_resp_display_info);
 	if (!resp_buf)
@@ -1028,8 +1096,12 @@ int virtio_gpu_cmd_get_display_info(struct virtio_gpu_device *vgdev)
 
 	vgdev->display_info_pending = true;
 	cmd_p->type = cpu_to_le32(VIRTIO_GPU_CMD_GET_DISPLAY_INFO);
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
-	return 0;
+	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	if (ret) {
+		vgdev->display_info_pending = false;
+		wake_up_all(&vgdev->resp_wq);
+	}
+	return ret;
 }
 
 int virtio_gpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, int idx)
@@ -1050,8 +1122,7 @@ int virtio_gpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, int idx)
 
 	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_GET_CAPSET_INFO);
 	cmd_p->capset_index = cpu_to_le32(idx);
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
-	return 0;
+	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
 int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
@@ -1060,7 +1131,7 @@ int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
 {
 	struct virtio_gpu_get_capset *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
-	int max_size;
+	int max_size, ret;
 	struct virtio_gpu_drv_cap_cache *cache_ent;
 	struct virtio_gpu_drv_cap_cache *search_ent;
 	void *resp_buf;
@@ -1125,9 +1196,13 @@ int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
 	cmd_p->capset_id = cpu_to_le32(vgdev->capsets[idx].id);
 	cmd_p->capset_version = cpu_to_le32(version);
 	*cache_p = cache_ent;
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
-
-	return 0;
+	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	if (ret) {
+		/* Concurrent readers may already hold this cache entry. */
+		atomic_set(&cache_ent->is_valid, ret);
+		wake_up_all(&vgdev->resp_wq);
+	}
+	return ret;
 }
 
 int virtio_gpu_cmd_get_edids(struct virtio_gpu_device *vgdev)
@@ -1135,7 +1210,7 @@ int virtio_gpu_cmd_get_edids(struct virtio_gpu_device *vgdev)
 	struct virtio_gpu_cmd_get_edid *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
 	void *resp_buf;
-	int scanout;
+	int scanout, ret;
 
 	if (WARN_ON(!vgdev->has_edid))
 		return -EINVAL;
@@ -1151,13 +1226,15 @@ int virtio_gpu_cmd_get_edids(struct virtio_gpu_device *vgdev)
 			 resp_buf);
 		cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_GET_EDID);
 		cmd_p->scanout = cpu_to_le32(scanout);
-		virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+		ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+		if (ret)
+			return ret;
 	}
 
 	return 0;
 }
 
-void virtio_gpu_cmd_context_create(struct virtio_gpu_device *vgdev, uint32_t id,
+int virtio_gpu_cmd_context_create(struct virtio_gpu_device *vgdev, uint32_t id,
 				   uint32_t context_init, uint32_t nlen,
 				   const char *name)
 {
@@ -1172,10 +1249,10 @@ void virtio_gpu_cmd_context_create(struct virtio_gpu_device *vgdev, uint32_t id,
 	cmd_p->nlen = cpu_to_le32(nlen);
 	cmd_p->context_init = cpu_to_le32(context_init);
 	strscpy(cmd_p->debug_name, name, sizeof(cmd_p->debug_name));
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
-void virtio_gpu_cmd_context_destroy(struct virtio_gpu_device *vgdev,
+int virtio_gpu_cmd_context_destroy(struct virtio_gpu_device *vgdev,
 				    uint32_t id)
 {
 	struct virtio_gpu_ctx_destroy *cmd_p;
@@ -1186,10 +1263,10 @@ void virtio_gpu_cmd_context_destroy(struct virtio_gpu_device *vgdev,
 
 	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_CTX_DESTROY);
 	cmd_p->hdr.ctx_id = cpu_to_le32(id);
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
-void virtio_gpu_cmd_context_attach_resource(struct virtio_gpu_device *vgdev,
+int virtio_gpu_cmd_context_attach_resource(struct virtio_gpu_device *vgdev,
 					    uint32_t ctx_id,
 					    struct virtio_gpu_object_array *objs)
 {
@@ -1204,7 +1281,7 @@ void virtio_gpu_cmd_context_attach_resource(struct virtio_gpu_device *vgdev,
 	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE);
 	cmd_p->hdr.ctx_id = cpu_to_le32(ctx_id);
 	cmd_p->resource_id = cpu_to_le32(bo->hw_res_handle);
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
 void virtio_gpu_cmd_context_detach_resource(struct virtio_gpu_device *vgdev,
@@ -1225,7 +1302,7 @@ void virtio_gpu_cmd_context_detach_resource(struct virtio_gpu_device *vgdev,
 	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
-void
+int
 virtio_gpu_cmd_resource_create_3d(struct virtio_gpu_device *vgdev,
 				  struct virtio_gpu_object *bo,
 				  struct virtio_gpu_object_params *params,
@@ -1234,6 +1311,7 @@ virtio_gpu_cmd_resource_create_3d(struct virtio_gpu_device *vgdev,
 {
 	struct virtio_gpu_resource_create_3d *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
+	int ret;
 
 	cmd_p = virtio_gpu_alloc_cmd(vgdev, &vbuf, sizeof(*cmd_p));
 	memset(cmd_p, 0, sizeof(*cmd_p));
@@ -1253,12 +1331,15 @@ virtio_gpu_cmd_resource_create_3d(struct virtio_gpu_device *vgdev,
 	cmd_p->nr_samples = cpu_to_le32(params->nr_samples);
 	cmd_p->flags = cpu_to_le32(params->flags);
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	ret = virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
 
+	if (ret)
+		return ret;
 	bo->created = true;
+	return 0;
 }
 
-void virtio_gpu_cmd_transfer_to_host_3d(struct virtio_gpu_device *vgdev,
+int virtio_gpu_cmd_transfer_to_host_3d(struct virtio_gpu_device *vgdev,
 					uint32_t ctx_id,
 					uint64_t offset, uint32_t level,
 					uint32_t stride,
@@ -1290,10 +1371,10 @@ void virtio_gpu_cmd_transfer_to_host_3d(struct virtio_gpu_device *vgdev,
 	cmd_p->stride = cpu_to_le32(stride);
 	cmd_p->layer_stride = cpu_to_le32(layer_stride);
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	return virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
 }
 
-void virtio_gpu_cmd_transfer_from_host_3d(struct virtio_gpu_device *vgdev,
+int virtio_gpu_cmd_transfer_from_host_3d(struct virtio_gpu_device *vgdev,
 					  uint32_t ctx_id,
 					  uint64_t offset, uint32_t level,
 					  uint32_t stride,
@@ -1339,10 +1420,10 @@ void virtio_gpu_cmd_transfer_from_host_3d(struct virtio_gpu_device *vgdev,
 	cmd_p->stride = cpu_to_le32(stride);
 	cmd_p->layer_stride = cpu_to_le32(layer_stride);
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	return virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
 }
 
-void virtio_gpu_cmd_submit(struct virtio_gpu_device *vgdev,
+int virtio_gpu_cmd_submit(struct virtio_gpu_device *vgdev,
 			   void *data, uint32_t data_size,
 			   uint32_t ctx_id,
 			   struct virtio_gpu_object_array *objs,
@@ -1362,34 +1443,38 @@ void virtio_gpu_cmd_submit(struct virtio_gpu_device *vgdev,
 	cmd_p->hdr.ctx_id = cpu_to_le32(ctx_id);
 	cmd_p->size = cpu_to_le32(data_size);
 
-	virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
+	return virtio_gpu_queue_fenced_ctrl_buffer(vgdev, vbuf, fence);
 }
 
-void virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
+int virtio_gpu_object_attach(struct virtio_gpu_device *vgdev,
 			      struct virtio_gpu_object *obj,
 			      struct virtio_gpu_mem_entry *ents,
 			      unsigned int nents)
 {
-	if (obj->attached)
-		return;
+	int ret;
 
-	virtio_gpu_cmd_resource_attach_backing(vgdev, obj->hw_res_handle,
+	if (obj->attached) {
+		kvfree(ents);
+		return 0;
+	}
+
+	ret = virtio_gpu_cmd_resource_attach_backing(vgdev, obj->hw_res_handle,
 					       ents, nents, NULL);
 
-	obj->attached = true;
+	if (!ret)
+		obj->attached = true;
+	return ret;
 }
 
-void virtio_gpu_object_detach(struct virtio_gpu_device *vgdev,
+int virtio_gpu_object_detach(struct virtio_gpu_device *vgdev,
 			      struct virtio_gpu_object *obj,
 			      struct virtio_gpu_fence *fence)
 {
 	if (!obj->attached)
-		return;
+		return 0;
 
-	virtio_gpu_cmd_resource_detach_backing(vgdev, obj->hw_res_handle,
+	return virtio_gpu_cmd_resource_detach_backing(vgdev, obj->hw_res_handle,
 					       fence);
-
-	obj->attached = false;
 }
 
 void virtio_gpu_cursor_ping(struct virtio_gpu_device *vgdev,
@@ -1436,12 +1521,14 @@ virtio_gpu_cmd_resource_assign_uuid(struct virtio_gpu_device *vgdev,
 	struct virtio_gpu_resource_assign_uuid *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
 	struct virtio_gpu_resp_resource_uuid *resp_buf;
+	int ret;
 
 	resp_buf = kzalloc_obj(*resp_buf);
 	if (!resp_buf) {
 		spin_lock(&vgdev->resource_export_lock);
 		bo->uuid_state = STATE_ERR;
 		spin_unlock(&vgdev->resource_export_lock);
+		wake_up_all(&vgdev->resp_wq);
 		virtio_gpu_array_put_free(objs);
 		return -ENOMEM;
 	}
@@ -1455,8 +1542,14 @@ virtio_gpu_cmd_resource_assign_uuid(struct virtio_gpu_device *vgdev,
 	cmd_p->resource_id = cpu_to_le32(bo->hw_res_handle);
 
 	vbuf->objs = objs;
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
-	return 0;
+	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	if (ret) {
+		spin_lock(&vgdev->resource_export_lock);
+		bo->uuid_state = STATE_ERR;
+		spin_unlock(&vgdev->resource_export_lock);
+		wake_up_all(&vgdev->resp_wq);
+	}
+	return ret;
 }
 
 static void virtio_gpu_cmd_resource_map_cb(struct virtio_gpu_device *vgdev,
@@ -1491,8 +1584,10 @@ int virtio_gpu_cmd_map(struct virtio_gpu_device *vgdev,
 	struct virtio_gpu_resp_map_info *resp_buf;
 
 	resp_buf = kzalloc_obj(*resp_buf);
-	if (!resp_buf)
+	if (!resp_buf) {
+		virtio_gpu_array_put_free(objs);
 		return -ENOMEM;
+	}
 
 	cmd_p = virtio_gpu_alloc_cmd_resp
 		(vgdev, virtio_gpu_cmd_resource_map_cb, &vbuf, sizeof(*cmd_p),
@@ -1504,8 +1599,7 @@ int virtio_gpu_cmd_map(struct virtio_gpu_device *vgdev,
 	cmd_p->offset = cpu_to_le64(offset);
 	vbuf->objs = objs;
 
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
-	return 0;
+	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
 void virtio_gpu_cmd_unmap(struct virtio_gpu_device *vgdev,
@@ -1523,7 +1617,7 @@ void virtio_gpu_cmd_unmap(struct virtio_gpu_device *vgdev,
 	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
-void
+int
 virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
 				    struct virtio_gpu_object *bo,
 				    struct virtio_gpu_object_params *params,
@@ -1532,6 +1626,7 @@ virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
 {
 	struct virtio_gpu_resource_create_blob *cmd_p;
 	struct virtio_gpu_vbuffer *vbuf;
+	int ret;
 
 	cmd_p = virtio_gpu_alloc_cmd(vgdev, &vbuf, sizeof(*cmd_p));
 	memset(cmd_p, 0, sizeof(*cmd_p));
@@ -1548,11 +1643,14 @@ virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
 	vbuf->data_buf = ents;
 	vbuf->data_size = sizeof(*ents) * nents;
 
-	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	ret = virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+	if (ret)
+		return ret;
 	bo->created = true;
 
 	if (nents)
 		bo->attached = true;
+	return 0;
 }
 
 void virtio_gpu_cmd_set_scanout_blob(struct virtio_gpu_device *vgdev,

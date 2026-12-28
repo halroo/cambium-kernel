@@ -562,9 +562,9 @@ int account_locked_vm(struct mm_struct *mm, unsigned long pages, bool inc)
 }
 EXPORT_SYMBOL_GPL(account_locked_vm);
 
-unsigned long vm_mmap_pgoff(struct file *file, unsigned long addr,
+unsigned long vm_mmap_with_flags(struct file *file, unsigned long addr,
 	unsigned long len, unsigned long prot,
-	unsigned long flag, unsigned long pgoff)
+	unsigned long flag, unsigned long pgoff, vma_flags_t vma_flags)
 {
 	loff_t off = (loff_t)pgoff << PAGE_SHIFT;
 	unsigned long ret;
@@ -578,7 +578,7 @@ unsigned long vm_mmap_pgoff(struct file *file, unsigned long addr,
 	if (!ret) {
 		if (mmap_write_lock_killable(mm))
 			return -EINTR;
-		ret = do_mmap(file, addr, len, prot, flag, EMPTY_VMA_FLAGS, pgoff,
+		ret = do_mmap(file, addr, len, prot, flag, vma_flags, pgoff,
 			      &populate, &uf);
 		mmap_write_unlock(mm);
 		userfaultfd_unmap_complete(mm, &uf);
@@ -586,6 +586,13 @@ unsigned long vm_mmap_pgoff(struct file *file, unsigned long addr,
 			mm_populate(ret, populate);
 	}
 	return ret;
+}
+
+unsigned long vm_mmap_pgoff(struct file *file, unsigned long addr,
+	unsigned long len, unsigned long prot,
+	unsigned long flag, unsigned long pgoff)
+{
+	return vm_mmap_with_flags(file, addr, len, prot, flag, pgoff, EMPTY_VMA_FLAGS);
 }
 
 /*

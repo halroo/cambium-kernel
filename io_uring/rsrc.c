@@ -3,6 +3,7 @@
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/file.h>
+#include <linux/darwin.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/nospec.h>
@@ -334,11 +335,11 @@ static int __io_sqe_files_update(struct io_ring_ctx *ctx,
 			io_file_bitmap_clear(&ctx->file_table, i);
 
 		if (fd != -1) {
-			struct file *file = fget(fd);
+			struct file *file = fget_darwin_dup(fd);
 			struct io_rsrc_node *node;
 
-			if (!file) {
-				err = -EBADF;
+			if (IS_ERR_OR_NULL(file)) {
+				err = file ? PTR_ERR(file) : -EBADF;
 				break;
 			}
 			/*
@@ -535,9 +536,9 @@ static int io_files_update_with_index_alloc(struct io_kiocb *req,
 			break;
 		}
 
-		file = fget(fd);
-		if (!file) {
-			ret = -EBADF;
+		file = fget_darwin_dup(fd);
+		if (IS_ERR_OR_NULL(file)) {
+			ret = file ? PTR_ERR(file) : -EBADF;
 			break;
 		}
 		/*
@@ -661,10 +662,12 @@ int io_sqe_files_register(struct io_ring_ctx *ctx, void __user *arg,
 			continue;
 		}
 
-		file = fget(fd);
-		ret = -EBADF;
-		if (unlikely(!file))
+		file = fget_darwin_dup(fd);
+		if (IS_ERR_OR_NULL(file)) {
+			ret = file ? PTR_ERR(file) : -EBADF;
 			goto fail;
+		}
+		ret = -EBADF;
 
 		/*
 		 * Don't allow io_uring instances to be registered.

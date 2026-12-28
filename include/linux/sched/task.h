@@ -14,6 +14,7 @@
 
 struct task_struct;
 struct rusage;
+struct darwin_clone_args;
 union thread_union;
 struct css_set;
 
@@ -31,7 +32,11 @@ struct kernel_clone_args {
 	u32 io_thread:1;
 	u32 user_worker:1;
 	u32 no_files:1;
+	u32 empty_files:1;
 	u32 umh:1;
+#ifdef CONFIG_BINFMT_MACHO
+	const struct darwin_clone_args *darwin;
+#endif
 	unsigned long stack;
 	unsigned long stack_size;
 	unsigned long tls;

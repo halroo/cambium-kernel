@@ -2756,6 +2756,12 @@ int nvme_disable_ctrl(struct nvme_ctrl *ctrl, bool shutdown)
 {
 	int ret;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) && shutdown) {
+		dev_emerg(ctrl->device,
+			  "baremetal-hw-guard: blocked NVME_CC_SHN_NORMAL register write\n");
+		return 0;
+	}
+
 	ctrl->ctrl_config &= ~NVME_CC_SHN_MASK;
 	if (shutdown)
 		ctrl->ctrl_config |= NVME_CC_SHN_NORMAL;
@@ -5007,6 +5013,10 @@ void nvme_complete_async_event(struct nvme_ctrl *ctrl, __le16 status,
 }
 EXPORT_SYMBOL_GPL(nvme_complete_async_event);
 
+#define NVME_SHARED_TAGS_AQ_DEPTH	4
+#define NVME_SHARED_TAGS_AQ_MQ_DEPTH	\
+	(NVME_SHARED_TAGS_AQ_DEPTH - NVME_NR_AEN_COMMANDS - 1)
+
 int nvme_alloc_admin_tag_set(struct nvme_ctrl *ctrl, struct blk_mq_tag_set *set,
 		const struct blk_mq_ops *ops, unsigned int cmd_size)
 {
@@ -5014,7 +5024,8 @@ int nvme_alloc_admin_tag_set(struct nvme_ctrl *ctrl, struct blk_mq_tag_set *set,
 
 	memset(set, 0, sizeof(*set));
 	set->ops = ops;
-	set->queue_depth = NVME_AQ_MQ_TAG_DEPTH;
+	set->queue_depth = (ctrl->quirks & NVME_QUIRK_SHARED_TAGS) ?
+		NVME_SHARED_TAGS_AQ_MQ_DEPTH : NVME_AQ_MQ_TAG_DEPTH;
 	if (ctrl->ops->flags & NVME_F_FABRICS)
 		/* Reserved for fabric connect and keep alive */
 		set->reserved_tags = 2;
@@ -5083,11 +5094,14 @@ int nvme_alloc_io_tag_set(struct nvme_ctrl *ctrl, struct blk_mq_tag_set *set,
 	set->ops = ops;
 	set->queue_depth = min_t(unsigned, ctrl->sqsize, BLK_MQ_MAX_DEPTH - 1);
 	/*
-	 * Some Apple controllers requires tags to be unique across admin and
-	 * the (only) I/O queue, so reserve the first 32 tags of the I/O queue.
+	 * Some Apple controllers require tags to be unique across admin and
+	 * the (only) I/O queue, so reserve the admin queue tags in the I/O
+	 * queue tagset.
 	 */
 	if (ctrl->quirks & NVME_QUIRK_SHARED_TAGS)
-		set->reserved_tags = NVME_AQ_DEPTH;
+		set->reserved_tags = ctrl->admin_tagset ?
+			ctrl->admin_tagset->queue_depth + NVME_NR_AEN_COMMANDS + 1 :
+			NVME_SHARED_TAGS_AQ_DEPTH;
 	else if (ctrl->ops->flags & NVME_F_FABRICS)
 		/* Reserved for fabric connect */
 		set->reserved_tags = 1;

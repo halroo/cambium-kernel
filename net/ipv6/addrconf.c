@@ -3223,6 +3223,54 @@ int addrconf_del_ifaddr(struct net *net, void __user *arg)
 	return err;
 }
 
+int addrconf_kernel_add_ifaddr(struct net *net, struct net_device *dev,
+			       const struct in6_addr *addr,
+			       const struct in6_addr *peer,
+			       unsigned int plen)
+{
+	struct ifa6_config cfg = {
+		.pfx = addr,
+		.plen = plen,
+		.ifa_flags = IFA_F_PERMANENT | IFA_F_NODAD,
+		.preferred_lft = INFINITY_LIFE_TIME,
+		.valid_lft = INFINITY_LIFE_TIME,
+	};
+	int err;
+
+	if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+	if (peer && !ipv6_addr_any(peer))
+		cfg.peer_pfx = peer;
+
+	rtnl_net_lock(net);
+	netdev_lock_ops(dev);
+	err = inet6_addr_add(net, dev, &cfg, 0, 0, NULL);
+	if (err == -EEXIST) {
+		(void)inet6_addr_del(net, dev->ifindex, 0, addr, plen, NULL);
+		err = inet6_addr_add(net, dev, &cfg, 0, 0, NULL);
+	}
+	netdev_unlock_ops(dev);
+	rtnl_net_unlock(net);
+	return err;
+}
+EXPORT_SYMBOL_GPL(addrconf_kernel_add_ifaddr);
+
+int addrconf_kernel_del_ifaddr(struct net *net, int ifindex,
+			       const struct in6_addr *addr,
+			       unsigned int plen)
+{
+	int err;
+
+	if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+
+	rtnl_net_lock(net);
+	err = inet6_addr_del(net, ifindex, 0, addr, plen, NULL);
+	rtnl_net_unlock(net);
+	return err;
+}
+EXPORT_SYMBOL_GPL(addrconf_kernel_del_ifaddr);
+
 static void add_addr(struct inet6_dev *idev, const struct in6_addr *addr,
 		     int plen, int scope, u8 proto)
 {

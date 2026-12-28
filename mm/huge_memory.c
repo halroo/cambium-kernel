@@ -77,6 +77,8 @@ static unsigned long deferred_split_count(struct shrinker *shrink,
 static unsigned long deferred_split_scan(struct shrinker *shrink,
 					 struct shrink_control *sc);
 static bool split_underused_thp = true;
+/* Anonymous resident pages needed before an unhinted private PMD fault. */
+static unsigned long anon_fault_min_pages __read_mostly;
 
 #define HUGE_ZERO_UNSET_PFN (~0UL)
 struct folio *huge_zero_folio __read_mostly;
@@ -637,6 +639,29 @@ static ssize_t hpage_pmd_size_show(struct kobject *kobj,
 static struct kobj_attribute hpage_pmd_size_attr =
 	__ATTR_RO(hpage_pmd_size);
 
+static ssize_t anon_fault_min_rss_kb_show(struct kobject *kobj,
+					  struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%lu\n", READ_ONCE(anon_fault_min_pages) <<
+			  (PAGE_SHIFT - 10));
+}
+
+static ssize_t anon_fault_min_rss_kb_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	unsigned long kb;
+	int err = kstrtoul(buf, 10, &kb);
+
+	if (err)
+		return err;
+	if (!IS_ALIGNED(kb, PAGE_SIZE >> 10))
+		return -EINVAL;
+	WRITE_ONCE(anon_fault_min_pages, kb >> (PAGE_SHIFT - 10));
+	return count;
+}
+static struct kobj_attribute anon_fault_min_rss_kb_attr =
+	__ATTR_RW(anon_fault_min_rss_kb);
+
 static ssize_t split_underused_thp_show(struct kobject *kobj,
 			    struct kobj_attribute *attr, char *buf)
 {
@@ -663,6 +688,7 @@ static struct attribute *hugepage_attr[] = {
 	&defrag_attr.attr,
 	&use_zero_page_attr.attr,
 	&hpage_pmd_size_attr.attr,
+	&anon_fault_min_rss_kb_attr.attr,
 #ifdef CONFIG_SHMEM
 	&shmem_enabled_attr.attr,
 #endif
@@ -1573,7 +1599,7 @@ vm_fault_t do_huge_pmd_anonymous_page(struct vm_fault *vmf)
 	khugepaged_enter_vma(vma, vma->vm_flags);
 
 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
-			!mm_forbids_zeropage(vma->vm_mm) &&
+			anon_fault_can_use_zeropage(vma->vm_mm) &&
 			transparent_hugepage_use_zero_page()) {
 		pgtable_t pgtable;
 		struct folio *zero_folio;
@@ -1613,6 +1639,18 @@ vm_fault_t do_huge_pmd_anonymous_page(struct vm_fault *vmf)
 		return ret;
 	}
 
+	/*
+	 * Sparse mappings can otherwise charge and zero a whole PMD for
+	 * each first write during exec. Leave huge zero mappings, explicit
+	 * advice and later collapse alone. Approximate RSS is sufficient
+	 * for this allocation preference.
+	 */
+	if (!(vma->vm_flags & VM_HUGEPAGE)) {
+		unsigned long min_pages = READ_ONCE(anon_fault_min_pages);
+
+		if (min_pages && get_mm_counter(vma->vm_mm, MM_ANONPAGES) < min_pages)
+			return VM_FAULT_FALLBACK;
+	}
 	return __do_huge_pmd_anonymous_page(vmf);
 }
 

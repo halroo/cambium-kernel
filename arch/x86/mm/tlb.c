@@ -13,6 +13,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/mmu_context.h>
 #include <linux/kvm_types.h>
+#include <linux/darwin.h>
 
 #include <asm/tlbflush.h>
 #include <asm/mmu_context.h>
@@ -217,6 +218,20 @@ static void clear_asid_other(void)
 
 atomic64_t last_mm_ctx_id = ATOMIC64_INIT(1);
 
+#ifdef CONFIG_BINFMT_MACHO
+void x86_tlb_clear_dyn_asids(bool keep_loaded)
+{
+	u16 loaded = this_cpu_read(cpu_tlbstate.loaded_mm_asid);
+	u16 asid;
+
+	for (asid = 0; asid < TLB_NR_DYN_ASIDS; asid++) {
+		if (keep_loaded && asid == loaded)
+			continue;
+		this_cpu_write(cpu_tlbstate.ctxs[asid].ctx_id, 0);
+	}
+}
+#endif
+
 struct new_asid {
 	unsigned int asid	: 16;
 	unsigned int need_flush : 1;
@@ -249,6 +264,7 @@ static struct new_asid choose_new_asid(struct mm_struct *next, u64 next_tlb_gen)
 
 	if (this_cpu_read(cpu_tlbstate.invalidate_other))
 		clear_asid_other();
+	darwin_x86_sync_submap_asids(false);
 
 	for (asid = 0; asid < TLB_NR_DYN_ASIDS; asid++) {
 		if (this_cpu_read(cpu_tlbstate.ctxs[asid].ctx_id) !=
@@ -845,6 +861,8 @@ void switch_mm_irqs_off(struct mm_struct *unused, struct mm_struct *next,
 	 * instruction.
 	 */
 	if (prev == next) {
+		int submap_action;
+
 		/* Not actually switching mm's */
 		VM_WARN_ON(is_dyn_asid(prev_asid) &&
 			   this_cpu_read(cpu_tlbstate.ctxs[prev_asid].ctx_id) !=
@@ -893,8 +911,17 @@ void switch_mm_irqs_off(struct mm_struct *unused, struct mm_struct *next,
 		 * The barrier synchronizes with the tlb_gen increment in
 		 * the TLB shootdown code.
 		 */
+		darwin_x86_activate_submap(next);
 		smp_mb();
 		next_tlb_gen = atomic64_read(&next->context.tlb_gen);
+		submap_action = darwin_x86_submap_same_mm(next, prev_asid, next_tlb_gen);
+		if (unlikely(submap_action)) {
+			if (submap_action > 0)
+				return;
+			ns.asid = prev_asid;
+			ns.need_flush = true;
+			goto reload_tlb;
+		}
 		if (this_cpu_read(cpu_tlbstate.ctxs[prev_asid].tlb_gen) ==
 				next_tlb_gen)
 			return;
@@ -918,6 +945,7 @@ void switch_mm_irqs_off(struct mm_struct *unused, struct mm_struct *next,
 		 * CR3 and cpu_tlbstate.loaded_mm are not all in sync.
 		 */
 		this_cpu_write(cpu_tlbstate.loaded_mm, LOADED_MM_SWITCHING);
+		darwin_x86_activate_submap(next);
 
 		/*
 		 * Make sure this CPU is set in mm_cpumask() such that we'll
@@ -969,10 +997,12 @@ reload_tlb:
 
 	this_cpu_write(cpu_tlbstate.loaded_mm, next);
 	this_cpu_write(cpu_tlbstate.loaded_mm_asid, ns.asid);
+	darwin_x86_finish_submap_switch(next);
 	cpu_tlbstate_update_lam(new_lam, mm_untag_mask(next));
 
 	if (next != prev) {
 		cr4_update_pce_mm(next);
+		darwin_x86_cr4_update_umip_mm(next);
 		switch_ldt(prev, next);
 	}
 }
@@ -1410,8 +1440,12 @@ void flush_tlb_mm_range(struct mm_struct *mm, unsigned long start,
 {
 	struct flush_tlb_info info;
 	bool remote_flush = false;
-	int cpu = get_cpu();
+	int cpu;
 	u64 new_tlb_gen;
+
+	if (unlikely(darwin_x86_flush_submap_mm(mm)))
+		return;
+	cpu = get_cpu();
 
 	/* This is also a barrier that synchronizes with switch_mm(). */
 	new_tlb_gen = inc_mm_tlb_gen(mm);

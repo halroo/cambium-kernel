@@ -21,6 +21,7 @@
  *  Copyright (C) 2016 Mellanox Technologies
  */
 
+#include <linux/ptrace.h>
 #include <linux/init.h>
 #include <linux/kd.h>
 #include <linux/kernel.h>
@@ -2281,13 +2282,13 @@ static int selinux_vm_enough_memory(struct mm_struct *mm, long pages)
 
 /* binprm security operations */
 
-static u32 ptrace_parent_sid(void)
+static u32 ptrace_parent_sid(bool exec)
 {
 	u32 sid = 0;
 	struct task_struct *tracer;
 
 	rcu_read_lock();
-	tracer = ptrace_parent(current);
+	tracer = ptrace_parent(exec ? ptrace_exec_target(current) : current);
 	if (tracer)
 		sid = task_sid_obj(tracer);
 	rcu_read_unlock();
@@ -2448,7 +2449,7 @@ static int selinux_bprm_creds_for_exec(struct linux_binprm *bprm)
 		/* Make sure that anyone attempting to ptrace over a task that
 		 * changes its SID has the appropriate permit */
 		if (bprm->unsafe & LSM_UNSAFE_PTRACE) {
-			u32 ptsid = ptrace_parent_sid();
+			u32 ptsid = ptrace_parent_sid(true);
 			if (ptsid != 0) {
 				rc = avc_has_perm(ptsid, new_crsec->sid,
 						  SECCLASS_PROCESS,
@@ -3327,7 +3328,7 @@ static int selinux_inode_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	}
 
 	if (ia_valid & (ATTR_MODE | ATTR_UID | ATTR_GID |
-			ATTR_ATIME_SET | ATTR_MTIME_SET | ATTR_TIMES_SET))
+			ATTR_ATIME_SET | ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_BTIME))
 		return dentry_has_perm(cred, dentry, FILE__SETATTR);
 
 	if (selinux_policycap_openperm() &&
@@ -6985,7 +6986,7 @@ static int selinux_lsm_setattr(u64 attr, void *value, size_t size)
 
 		/* Check for ptracing, and update the task SID if ok.
 		   Otherwise, leave SID unchanged and fail. */
-		ptsid = ptrace_parent_sid();
+		ptsid = ptrace_parent_sid(false);
 		if (ptsid != 0) {
 			error = avc_has_perm(ptsid, sid, SECCLASS_PROCESS,
 					     PROCESS__PTRACE, NULL);

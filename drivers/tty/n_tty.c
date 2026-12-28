@@ -2476,22 +2476,24 @@ static unsigned long inq_canon(struct n_tty_data *ldata)
 	return nr;
 }
 
+static unsigned int n_tty_input_count(struct tty_struct *tty)
+{
+	struct n_tty_data *ldata = tty->disc_data;
+
+	guard(rwsem_write)(&tty->termios_rwsem);
+	if (L_ICANON(tty) && !L_EXTPROC(tty))
+		return inq_canon(ldata);
+	return read_cnt(ldata);
+}
+
 static int n_tty_ioctl(struct tty_struct *tty, unsigned int cmd,
 		       unsigned long arg)
 {
-	struct n_tty_data *ldata = tty->disc_data;
-	unsigned int num;
-
 	switch (cmd) {
 	case TIOCOUTQ:
 		return put_user(tty_chars_in_buffer(tty), (int __user *) arg);
 	case TIOCINQ:
-		scoped_guard(rwsem_write, &tty->termios_rwsem)
-			if (L_ICANON(tty) && !L_EXTPROC(tty))
-				num = inq_canon(ldata);
-			else
-				num = read_cnt(ldata);
-		return put_user(num, (unsigned int __user *) arg);
+		return put_user(n_tty_input_count(tty), (unsigned int __user *) arg);
 	default:
 		return n_tty_ioctl_helper(tty, cmd, arg);
 	}
@@ -2514,6 +2516,19 @@ static struct tty_ldisc_ops n_tty_ops = {
 	.receive_buf2	 = n_tty_receive_buf2,
 	.lookahead_buf	 = n_tty_lookahead_flow_ctrl,
 };
+
+unsigned int tty_ldisc_input_count(struct tty_struct *tty)
+{
+	struct tty_ldisc *ld = tty_ldisc_ref_wait(tty);
+	unsigned int count = 0;
+
+	if (ld) {
+		if (ld->ops == &n_tty_ops)
+			count = n_tty_input_count(tty);
+		tty_ldisc_deref(ld);
+	}
+	return count;
+}
 
 /**
  *	n_tty_inherit_ops	-	inherit N_TTY methods

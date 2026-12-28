@@ -49,6 +49,7 @@
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/fserror.h>
+#include <linux/darwin.h>
 
 #include "ext4.h"
 #include "ext4_extents.h"	/* Needed for trace points definition */
@@ -1696,6 +1697,8 @@ static const struct super_operations ext4_sops = {
 	.freeze_fs	= ext4_freeze,
 	.unfreeze_fs	= ext4_unfreeze,
 	.statfs		= ext4_statfs,
+	.get_fslabel	= ext4_get_fslabel,
+	.set_fslabel	= ext4_set_fslabel,
 	.show_options	= ext4_show_options,
 	.shutdown	= ext4_shutdown,
 #ifdef CONFIG_QUOTA
@@ -1736,7 +1739,7 @@ enum {
 	Opt_discard, Opt_nodiscard, Opt_init_itable, Opt_noinit_itable,
 	Opt_max_dir_size_kb, Opt_nojournal_checksum, Opt_nombcache,
 	Opt_no_prefetch_block_bitmaps, Opt_mb_optimize_scan,
-	Opt_errors, Opt_data, Opt_data_err, Opt_jqfmt, Opt_dax_type,
+	Opt_errors, Opt_data, Opt_data_err, Opt_jqfmt, Opt_dax_type, Opt_darwin_flags,
 #ifdef CONFIG_EXT4_DEBUG
 	Opt_fc_debug_max_replay, Opt_fc_debug_force
 #endif
@@ -1874,6 +1877,7 @@ static const struct fs_parameter_spec ext4_param_specs[] = {
 	fsparam_flag	("no_prefetch_block_bitmaps",
 						Opt_no_prefetch_block_bitmaps),
 	fsparam_s32	("mb_optimize_scan",	Opt_mb_optimize_scan),
+	fsparam_flag("darwin_flags",		Opt_darwin_flags),
 	fsparam_string	("check",		Opt_removed),	/* mount option from ext2/3 */
 	fsparam_flag	("nocheck",		Opt_removed),	/* mount option from ext2/3 */
 	fsparam_flag	("reservation",		Opt_removed),	/* mount option from ext2/3 */
@@ -1967,6 +1971,7 @@ static const struct mount_opts {
 	{Opt_nombcache, EXT4_MOUNT_NO_MBCACHE, MOPT_SET},
 	{Opt_no_prefetch_block_bitmaps, EXT4_MOUNT_NO_PREFETCH_BLOCK_BITMAPS,
 	 MOPT_SET},
+	{Opt_darwin_flags, 0, MOPT_EXT4_ONLY},
 #ifdef CONFIG_EXT4_DEBUG
 	{Opt_fc_debug_force, EXT4_MOUNT2_JOURNAL_FAST_COMMIT,
 	 MOPT_SET | MOPT_2 | MOPT_EXT4_ONLY},
@@ -2047,6 +2052,7 @@ struct ext4_fs_context {
 	kuid_t		s_resuid;
 	kgid_t		s_resgid;
 	ext4_fsblk_t	s_sb_block;
+	bool		darwin_flags;
 };
 
 static void ext4_fc_free(struct fs_context *fc)
@@ -2228,6 +2234,11 @@ static int ext4_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	}
 
 	switch (token) {
+	case Opt_darwin_flags:
+		if (!IS_ENABLED(CONFIG_BINFMT_MACHO))
+			return -EOPNOTSUPP;
+		ctx->darwin_flags = true;
+		return 0;
 #ifdef CONFIG_QUOTA
 	case Opt_usrjquota:
 		if (!*param->string)
@@ -2812,6 +2823,9 @@ static int ext4_check_opt_consistency(struct fs_context *fc,
 			 "Mount option(s) incompatible with ext3");
 		return -EINVAL;
 	}
+	if (is_remount && ctx->darwin_flags &&
+	    !(sb->s_iflags & SB_I_MACHO_BSD_FLAGS))
+		return invalf(fc, "darwin_flags must be enabled at initial mount");
 
 	if (ctx->s_want_extra_isize >
 	    (sbi->s_inode_size - EXT4_GOOD_OLD_INODE_SIZE)) {
@@ -3115,6 +3129,9 @@ static int _ext4_show_options(struct seq_file *seq, struct super_block *sb,
 
 	if (ext4_forced_shutdown(sb))
 		SEQ_OPTS_PUTS("shutdown");
+
+	if (sb->s_iflags & SB_I_MACHO_BSD_FLAGS)
+		SEQ_OPTS_PUTS("darwin_flags");
 
 	ext4_show_quota_options(seq, sb);
 	return 0;
@@ -5434,6 +5451,13 @@ static int __ext4_fill_super(struct fs_context *fc, struct super_block *sb)
 		goto failed_mount;
 
 	ext4_apply_options(fc, sb);
+	sb->s_iflags |= SB_I_SETTABLE_BTIME;
+	if (ctx->darwin_flags) {
+		sb->s_iflags |= SB_I_MACHO_BSD_FLAGS;
+		err = darwin_sb_set_fs_type(sb, "apfs");
+		if (err)
+			goto failed_mount;
+	}
 
 	err = ext4_check_large_folio(sb);
 	if (err < 0)
@@ -5902,7 +5926,22 @@ free_sbi:
 
 static int ext4_get_tree(struct fs_context *fc)
 {
-	return get_tree_bdev(fc, ext4_fill_super);
+	struct ext4_fs_context *ctx = fc->fs_private;
+	struct super_block *sb;
+	int ret;
+
+	ret = get_tree_bdev(fc, ext4_fill_super);
+	if (ret || !ctx->darwin_flags)
+		return ret;
+	sb = fc->root->d_sb;
+	if (sb->s_iflags & SB_I_MACHO_BSD_FLAGS)
+		return 0;
+
+	/* An already mounted superblock must keep its inode reload policy. */
+	dput(fc->root);
+	fc->root = NULL;
+	deactivate_locked_super(sb);
+	return invalf(fc, "darwin_flags must be enabled at initial mount");
 }
 
 /*

@@ -43,6 +43,7 @@
 
 #include <asm/current.h>
 #include <linux/uaccess.h>
+#include <linux/darwin.h>
 #include "util.h"
 
 /* one msq_queue structure for each present queue on the system */
@@ -320,6 +321,9 @@ SYSCALL_DEFINE2(msgget, key_t, key, int, msgflg)
 static inline unsigned long
 copy_msqid_to_user(void __user *buf, struct msqid64_ds *in, int version)
 {
+	if (darwin_sysv_ipc())
+		return darwin_sysv_copy_msqid_to_user(buf, in);
+
 	switch (version) {
 	case IPC_64:
 		return copy_to_user(buf, in, sizeof(*in));
@@ -365,6 +369,9 @@ copy_msqid_to_user(void __user *buf, struct msqid64_ds *in, int version)
 static inline unsigned long
 copy_msqid_from_user(struct msqid64_ds *out, void __user *buf, int version)
 {
+	if (darwin_sysv_ipc())
+		return darwin_sysv_copy_msqid_from_user(out, buf);
+
 	switch (version) {
 	case IPC_64:
 		if (copy_from_user(out, buf, sizeof(*out)))
@@ -538,6 +545,10 @@ static int msgctl_stat(struct ipc_namespace *ns, int msqid,
 		}
 	}
 
+	err = security_msg_queue_msgctl(&msq->q_perm, cmd);
+	if (err)
+		goto out_unlock;
+
 	/* see comment for SHM_STAT_ANY */
 	if (cmd == MSG_STAT_ANY)
 		audit_ipc_obj(&msq->q_perm);
@@ -546,10 +557,6 @@ static int msgctl_stat(struct ipc_namespace *ns, int msqid,
 		if (ipcperms(ns, &msq->q_perm, S_IRUGO))
 			goto out_unlock;
 	}
-
-	err = security_msg_queue_msgctl(&msq->q_perm, cmd);
-	if (err)
-		goto out_unlock;
 
 	ipc_lock_object(&msq->q_perm);
 
@@ -626,8 +633,9 @@ static long ksys_msgctl(int msqid, int cmd, struct msqid_ds __user *buf, int ver
 			err = -EFAULT;
 		return err;
 	case IPC_SET:
-		if (copy_msqid_from_user(&msqid64, buf, version))
-			return -EFAULT;
+		err = copy_msqid_from_user(&msqid64, buf, version);
+		if (err)
+			return err < 0 ? err : -EFAULT;
 		return msgctl_down(ns, msqid, cmd, &msqid64.msg_perm,
 				   msqid64.msg_qbytes);
 	case IPC_RMID:
@@ -880,6 +888,10 @@ static long do_msgsnd(int msqid, long mtype, void __user *mtext,
 	for (;;) {
 		struct msg_sender s;
 
+		err = security_msg_queue_msgsnd(&msq->q_perm, msg, msgflg);
+		if (err)
+			goto out_unlock0;
+
 		err = -EACCES;
 		if (ipcperms(ns, &msq->q_perm, S_IWUGO))
 			goto out_unlock0;
@@ -889,10 +901,6 @@ static long do_msgsnd(int msqid, long mtype, void __user *mtext,
 			err = -EIDRM;
 			goto out_unlock0;
 		}
-
-		err = security_msg_queue_msgsnd(&msq->q_perm, msg, msgflg);
-		if (err)
-			goto out_unlock0;
 
 		if (msg_fits_inqueue(msq, msgsz))
 			break;
@@ -1080,7 +1088,9 @@ static struct msg_msg *find_msg(struct msg_queue *msq, long *msgtyp, int mode)
 		if (testmsg(msg, *msgtyp, mode) &&
 		    !security_msg_queue_msgrcv(&msq->q_perm, msg, current,
 					       *msgtyp, mode)) {
-			if (mode == SEARCH_LESSEQUAL && msg->m_type != 1) {
+			/* Darwin takes the first eligible message in queue order. */
+			if (mode == SEARCH_LESSEQUAL && msg->m_type != 1 &&
+			    !darwin_sysv_ipc()) {
 				*msgtyp = msg->m_type - 1;
 				found = msg;
 			} else if (mode == SEARCH_NUMBER) {
@@ -1128,6 +1138,13 @@ static long do_msgrcv(int msqid, void __user *buf, size_t bufsz, long msgtyp, in
 
 	for (;;) {
 		struct msg_receiver msr_d;
+		int err;
+
+		err = security_msg_queue_associate(&msq->q_perm, 0);
+		if (err) {
+			msg = ERR_PTR(err);
+			goto out_unlock1;
+		}
 
 		msg = ERR_PTR(-EACCES);
 		if (ipcperms(ns, &msq->q_perm, S_IRUGO))

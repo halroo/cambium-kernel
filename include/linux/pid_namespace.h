@@ -15,6 +15,9 @@
 #define MAX_PID_NS_LEVEL 32
 
 struct fs_pin;
+#ifdef CONFIG_BINFMT_MACHO
+struct darwin_pid_ns;
+#endif
 
 #if defined(CONFIG_SYSCTL) && defined(CONFIG_MEMFD_CREATE)
 /* modes for vm.memfd_noexec sysctl */
@@ -24,6 +27,9 @@ struct fs_pin;
 #endif
 
 struct pid_namespace {
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_pid_ns *darwin;
+#endif
 	struct idr idr;
 	struct rcu_head rcu;
 	unsigned int pid_allocated;

@@ -76,7 +76,13 @@ static void gen11_rc6_enable(struct intel_rc6 *rc6)
 		intel_uncore_write_fw(uncore, GEN10_MEDIA_WAKE_RATE_LIMIT, 150);
 
 		intel_uncore_write_fw(uncore, GEN6_RC_EVALUATION_INTERVAL, 125000); /* 12500 * 1280ns */
-		intel_uncore_write_fw(uncore, GEN6_RC_IDLE_HYSTERSIS, 25); /* 25 * 1280ns */
+		/*
+		 * Leave time for the CPU to prepare the next submission in a
+		 * burst. Automatic RC6 can otherwise introduce wake latency
+		 * between requests even while the GT wakeref is held. This
+		 * timer does not delay explicit RC6 entry when parking the GT.
+		 */
+		intel_uncore_write_fw(uncore, GEN6_RC_IDLE_HYSTERSIS, 625); /* 800 us */
 		for_each_engine(engine, rc6_to_gt(rc6), id)
 			intel_uncore_write_fw(uncore, RING_MAX_IDLE(engine->mmio_base), 10);
 

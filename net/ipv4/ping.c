@@ -19,6 +19,7 @@
 #include <linux/types.h>
 #include <linux/fcntl.h>
 #include <linux/socket.h>
+#include <linux/darwin.h>
 #include <linux/sockios.h>
 #include <linux/in.h>
 #include <linux/errno.h>
@@ -256,6 +257,8 @@ int ping_init_sock(struct sock *sk)
 
 	if (sk->sk_family == AF_INET6)
 		sk->sk_ipv6only = 1;
+	if (darwin_ping_allow_unpriv())
+		return 0;
 
 	inet_get_ping_group_range_net(net, &low, &high);
 	if (gid_lte(low, group) && gid_lte(group, high))
@@ -808,6 +811,7 @@ back_from_confirm:
 	pfh.icmph.checksum = 0;
 	pfh.icmph.un.echo.id = inet->inet_sport;
 	pfh.icmph.un.echo.sequence = user_icmph.un.echo.sequence;
+	darwin_ping_v4_save_id(sk, user_icmph.un.echo.id);
 	pfh.msg = msg;
 	pfh.wcheck = 0;
 	pfh.family = AF_INET;
@@ -860,16 +864,21 @@ int ping_recvmsg(struct sock *sk, struct msghdr *msg, size_t len, int flags)
 	if (!skb)
 		goto out;
 
-	copied = skb->len;
-	if (copied > len) {
-		msg->msg_flags |= MSG_TRUNC;
-		copied = len;
-	}
+	if (darwin_ping_v4_recvmsg(sk, skb, family, msg, len, &copied, &err)) {
+		if (err)
+			goto done;
+	} else {
+		copied = skb->len;
+		if (copied > len) {
+			msg->msg_flags |= MSG_TRUNC;
+			copied = len;
+		}
 
-	/* Don't bother checking the checksum */
-	err = skb_copy_datagram_msg(skb, 0, msg, copied);
-	if (err)
-		goto done;
+		/* Don't bother checking the checksum */
+		err = skb_copy_datagram_msg(skb, 0, msg, copied);
+		if (err)
+			goto done;
+	}
 
 	sock_recv_timestamp(msg, sk, skb);
 

@@ -41,6 +41,7 @@
 
 #include <linux/kernel_stat.h>
 #include <linux/mm.h>
+#include <linux/darwin.h>
 #include <linux/mm_inline.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/numa_balancing.h>
@@ -176,7 +177,15 @@ void mm_trace_rss_stat(struct mm_struct *mm, int member)
 static void free_pte_range(struct mmu_gather *tlb, pmd_t *pmd,
 			   unsigned long addr)
 {
-	pgtable_t token = pmd_pgtable(*pmd);
+	pgtable_t token;
+
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+	if (pmd_is_macho_shared_borrow_addr(tlb->mm, addr, *pmd)) {
+		macho_borrow_pmd_clear(pmd);
+		return;
+	}
+#endif
+	token = pmd_pgtable(*pmd);
 	pmd_clear(pmd);
 	pte_free_tlb(tlb, token, addr);
 	mm_dec_nr_ptes(tlb->mm);
@@ -1032,7 +1041,7 @@ copy_nonpresent_pte(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		rss[mm_counter(folio)]++;
 
 		if (!softleaf_is_migration_read(entry) &&
-				vma_is_cow_mapping(dst_vma)) {
+		    vma_may_have_anon_pages(src_vma)) {
 			/*
 			 * COW mappings require pages in both parent and child
 			 * to be set to read. A previously exclusive entry is
@@ -1200,6 +1209,21 @@ static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
 	set_ptes(dst_vma->vm_mm, addr, dst_pte, pte, nr);
 }
 
+static inline bool
+vma_can_skip_file_pte_copy(struct vm_area_struct *dst_vma,
+			   struct vm_area_struct *src_vma)
+{
+	struct file *file = src_vma->vm_file;
+
+	if (!file || src_vma->vm_private_data || !src_vma->vm_ops ||
+	    (dst_vma->vm_flags & (VM_COPY_ON_FORK | VM_SHARED | VM_LOCKED)) ||
+	    userfaultfd_armed(dst_vma))
+		return false;
+	return file->f_mapping == file_inode(file)->i_mapping &&
+	       src_vma->vm_ops->map_pages == filemap_map_pages &&
+	       (src_vma->vm_ops->fault == filemap_fault || vma_is_shmem(src_vma));
+}
+
 /*
  * Copy one present PTE, trying to batch-process subsequent PTEs that map
  * consecutive pages of the same folio by copying them as well.
@@ -1210,7 +1234,8 @@ static __always_inline void __copy_present_ptes(struct vm_area_struct *dst_vma,
 static inline int
 copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 		 pte_t *dst_pte, pte_t *src_pte, pte_t pte, unsigned long addr,
-		 int max_nr, int *rss, struct folio **prealloc)
+		 int max_nr, int *rss, struct folio **prealloc,
+		 bool skip_clean_file)
 {
 	fpb_t flags = FPB_MERGE_WRITE;
 	struct page *page;
@@ -1235,6 +1260,9 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 			flags |= FPB_RESPECT_SOFT_DIRTY;
 
 		nr = folio_pte_batch_flags(folio, src_vma, src_pte, &pte, max_nr, flags);
+		if (skip_clean_file && !folio_test_anon(folio) && !pte_write(pte) &&
+		    !(vma_soft_dirty_enabled(src_vma) && pte_soft_dirty(pte)))
+			return nr;
 		folio_ref_add(folio, nr);
 		if (folio_test_anon(folio)) {
 			if (unlikely(folio_try_dup_anon_rmap_ptes(folio, page,
@@ -1252,6 +1280,10 @@ copy_present_ptes(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma
 				    addr, nr);
 		return nr;
 	}
+
+	if (skip_clean_file && !folio_test_anon(folio) && !pte_write(pte) &&
+	    !(vma_soft_dirty_enabled(src_vma) && pte_soft_dirty(pte)))
+		return 1;
 
 	folio_get(folio);
 	if (folio_test_anon(folio)) {
@@ -1302,6 +1334,44 @@ static inline struct folio *folio_prealloc(struct mm_struct *src_mm,
 	return new_folio;
 }
 
+static bool
+src_pmd_needs_copy(struct vm_area_struct *src_vma, pmd_t *src_pmd,
+		   unsigned long addr, unsigned long end)
+{
+	struct mm_struct *src_mm = src_vma->vm_mm;
+	bool soft_dirty = vma_soft_dirty_enabled(src_vma);
+	pte_t *orig_src_pte, *src_pte;
+	pmd_t dummy_pmdval;
+	spinlock_t *src_ptl;
+	bool need_copy = false;
+
+	src_pte = pte_offset_map_rw_nolock(src_mm, src_pmd, addr, &dummy_pmdval,
+					   &src_ptl);
+	if (!src_pte)
+		return false;
+	orig_src_pte = src_pte;
+	spin_lock(src_ptl);
+	for (; addr != end; src_pte++, addr += PAGE_SIZE) {
+		pte_t ptent = ptep_get(src_pte);
+		struct page *page;
+
+		if (pte_none(ptent))
+			continue;
+		if (unlikely(!pte_present(ptent)) || pte_write(ptent) ||
+		    (soft_dirty && pte_soft_dirty(ptent))) {
+			need_copy = true;
+			break;
+		}
+		page = vm_normal_page(src_vma, addr, ptent);
+		if (!page || folio_test_anon(page_folio(page))) {
+			need_copy = true;
+			break;
+		}
+	}
+	pte_unmap_unlock(orig_src_pte, src_ptl);
+	return need_copy;
+}
+
 static int
 copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	       pmd_t *dst_pmd, pmd_t *src_pmd, unsigned long addr,
@@ -1309,6 +1379,7 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 {
 	struct mm_struct *dst_mm = dst_vma->vm_mm;
 	struct mm_struct *src_mm = src_vma->vm_mm;
+	bool skip_clean_file = vma_can_skip_file_pte_copy(dst_vma, src_vma);
 	pte_t *orig_src_pte, *orig_dst_pte;
 	pte_t *src_pte, *dst_pte;
 	pmd_t dummy_pmdval;
@@ -1319,6 +1390,10 @@ copy_pte_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	softleaf_t entry = softleaf_mk_none();
 	struct folio *prealloc = NULL;
 	int nr;
+
+	if (skip_clean_file && pmd_none(*dst_pmd) &&
+	    !src_pmd_needs_copy(src_vma, src_pmd, addr, end))
+		return 0;
 
 again:
 	progress = 0;
@@ -1400,7 +1475,8 @@ again:
 		/* copy_present_ptes() will clear `*prealloc' if consumed */
 		max_nr = (end - addr) / PAGE_SIZE;
 		ret = copy_present_ptes(dst_vma, src_vma, dst_pte, src_pte,
-					ptent, addr, max_nr, rss, &prealloc);
+					ptent, addr, max_nr, rss, &prealloc,
+					skip_clean_file);
 		/*
 		 * If we need a pre-allocated page for this pte, drop the
 		 * locks, allocate, and try again.
@@ -1473,6 +1549,9 @@ copy_pmd_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma,
 	src_pmd = pmd_offset(src_pud, addr);
 	do {
 		next = pmd_addr_end(addr, end);
+		if (macho_copy_borrowed_pmd(dst_vma, src_mm, dst_pmd, src_pmd,
+					    addr, next))
+			continue;
 		if (pmd_is_huge(*src_pmd)) {
 			int err;
 
@@ -1573,6 +1652,10 @@ vma_needs_copy(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 	 */
 	if (src_vma->anon_vma)
 		return true;
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+	if (vma_test(src_vma, VMA_MACHO_SHARED_PMD_BIT))
+		return true;
+#endif
 
 	/*
 	 * Don't copy ptes where a page fault will fill them correctly.  Fork
@@ -1593,7 +1676,7 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 	struct mm_struct *src_mm = src_vma->vm_mm;
 	struct mmu_notifier_range range;
 	unsigned long next;
-	bool is_cow;
+	bool is_cow, protect_anon;
 	int ret;
 
 	if (!vma_needs_copy(dst_vma, src_vma))
@@ -1609,11 +1692,15 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 	 * vma_is_cow_mapping() returns true.
 	 */
 	is_cow = vma_is_cow_mapping(src_vma);
+	protect_anon = vma_may_have_anon_pages(src_vma);
 
 	if (is_cow) {
 		mmu_notifier_range_init(&range, MMU_NOTIFY_PROTECTION_PAGE,
 					0, src_mm, addr, end);
 		mmu_notifier_invalidate_range_start(&range);
+	}
+	/* Fork can clear PageAnonExclusive even when all PTEs are read-only. */
+	if (protect_anon) {
 		/*
 		 * Disabling preemption is not needed for the write side, as
 		 * the read side doesn't spin, but goes to the mmap_lock.
@@ -1639,10 +1726,10 @@ copy_page_range(struct vm_area_struct *dst_vma, struct vm_area_struct *src_vma)
 		}
 	} while (dst_pgd++, src_pgd++, addr = next, addr != end);
 
-	if (is_cow) {
+	if (protect_anon)
 		raw_write_seqcount_end(&src_mm->write_protect_seq);
+	if (is_cow)
 		mmu_notifier_invalidate_range_end(&range);
-	}
 	return ret;
 }
 
@@ -2132,6 +2219,10 @@ static inline unsigned long zap_pmd_range(struct mmu_gather *tlb,
 	pmd = pmd_offset(pud, addr);
 	do {
 		next = pmd_addr_end(addr, end);
+		if (macho_unshare_pmd_tlb(tlb->mm, tlb, pmd, addr) && pmd_none(*pmd)) {
+			addr = next;
+			continue;
+		}
 		if (pmd_is_huge(*pmd)) {
 			if (next - addr != HPAGE_PMD_SIZE)
 				__split_huge_pmd(vma, pmd, addr, false);
@@ -5200,8 +5291,9 @@ check_folio:
 	 */
 	arch_swap_restore(folio_swap(entry, folio), folio);
 
-	add_mm_counter(vma->vm_mm, MM_ANONPAGES, nr_pages);
+	/* A swap-in must not expose both forms of the same charge. */
 	add_mm_counter(vma->vm_mm, MM_SWAPENTS, -nr_pages);
+	add_mm_counter(vma->vm_mm, MM_ANONPAGES, nr_pages);
 	pte = mk_pte(page, vma->vm_page_prot);
 	if (pte_swp_soft_dirty(vmf->orig_pte))
 		pte = pte_mksoft_dirty(pte);
@@ -5489,7 +5581,7 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 
 	/* Use the zero-page for reads */
 	if (!(vmf->flags & FAULT_FLAG_WRITE) &&
-			!mm_forbids_zeropage(vma->vm_mm)) {
+			anon_fault_can_use_zeropage(vma->vm_mm)) {
 		entry = pte_mkspecial(pfn_pte(zero_pfn(vmf->address),
 						vma->vm_page_prot));
 		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
@@ -5749,7 +5841,8 @@ void set_pte_range(struct vm_fault *vmf, struct folio *folio,
 	flush_icache_pages(vma, page, nr);
 	entry = mk_pte(page, vma->vm_page_prot);
 
-	if (prefault && arch_wants_old_prefaulted_pte())
+	if (prefault && (arch_wants_old_prefaulted_pte() ||
+			 unlikely(darwin_mm_is_shared_submap(vma->vm_mm))))
 		entry = pte_mkold(entry);
 	else
 		entry = pte_sw_mkyoung(entry);
@@ -6006,6 +6099,135 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 	return ret;
 }
 
+#ifdef CONFIG_BINFMT_MACHO
+/*
+ * Non-blockingly pre-populate PTEs for already-resident page-cache folios in
+ * a read-only private file VMA using vma->vm_ops->map_pages().
+ * Caller must hold mmap_lock on vma->vm_mm.
+ */
+void macho_premap_file_vma(struct vm_area_struct *vma,
+			   unsigned long start, unsigned long end)
+{
+	struct mm_struct *mm = vma->vm_mm;
+	struct address_space *mapping;
+	unsigned long addr, next;
+
+	mmap_assert_locked(mm);
+
+	if (!vma->vm_file || !vma->vm_ops || !vma->vm_ops->map_pages)
+		return;
+	if ((vma->vm_flags & (VM_WRITE | VM_SHARED | VM_PFNMAP | VM_IO |
+			      VM_DONTEXPAND | VM_HUGETLB | VM_RAND_READ)) ||
+	    !(vma->vm_flags & (VM_READ | VM_EXEC)))
+		return;
+	if (vma_test(vma, VMA_MACHO_SHARED_PMD_BIT) ||
+	    uffd_disable_fault_around(vma))
+		return;
+
+	start = max(PAGE_ALIGN(start), vma->vm_start);
+	end = min(end & PAGE_MASK, vma->vm_end);
+	if (start >= end)
+		return;
+
+	mapping = vma->vm_file->f_mapping;
+	if (!mapping || mapping_empty(mapping))
+		return;
+
+	for (addr = start; addr < end; addr = next) {
+		pgoff_t start_pgoff = linear_page_index(vma, addr);
+		pgoff_t pgoff_rem = PTRS_PER_PTE -
+				    (start_pgoff & (PTRS_PER_PTE - 1));
+		pgoff_t end_pgoff;
+		struct vm_fault vmf = {
+			.vma = vma,
+			.address = addr,
+			.real_address = addr,
+			.flags = FAULT_FLAG_DEFAULT,
+			.pgoff = start_pgoff,
+			.gfp_mask = __get_fault_gfp_mask(vma),
+		};
+		pgd_t *pgd;
+		p4d_t *p4d;
+		pmd_t orig_pmd;
+		loff_t isize;
+
+		isize = i_size_read(mapping->host);
+		if (isize <= (loff_t)start_pgoff << PAGE_SHIFT)
+			break;
+
+		next = min(pmd_addr_end(addr, end),
+			   addr + (pgoff_rem << PAGE_SHIFT));
+		end_pgoff = start_pgoff + ((next - addr) >> PAGE_SHIFT) - 1;
+
+		if (!filemap_range_has_page(mapping,
+					    (loff_t)start_pgoff << PAGE_SHIFT,
+					    ((loff_t)end_pgoff << PAGE_SHIFT) +
+					    PAGE_SIZE - 1))
+			continue;
+
+		pgd = pgd_offset(mm, addr);
+		p4d = p4d_alloc(mm, pgd, addr);
+		if (!p4d)
+			break;
+		vmf.pud = pud_alloc(mm, p4d, addr);
+		if (!vmf.pud || pud_trans_unstable(vmf.pud))
+			continue;
+		vmf.pmd = pmd_alloc(mm, vmf.pud, addr);
+		if (!vmf.pmd)
+			break;
+
+		orig_pmd = pmdp_get_lockless(vmf.pmd);
+		if (!pmd_none(orig_pmd)) {
+			if (!pmd_present(orig_pmd) || pmd_leaf(orig_pmd) ||
+			    pmd_bad(orig_pmd))
+				continue;
+#ifdef CONFIG_SPLIT_PTE_PTLOCKS
+			if (pmd_is_macho_shared_borrow_addr(mm, addr, orig_pmd))
+				continue;
+#endif
+		} else if (!thp_vma_suitable_order(vma, addr & HPAGE_PMD_MASK,
+						   PMD_ORDER)) {
+			if (pte_alloc(mm, vmf.pmd))
+				break;
+			orig_pmd = pmdp_get_lockless(vmf.pmd);
+			if (!pmd_present(orig_pmd) || pmd_leaf(orig_pmd) ||
+			    pmd_bad(orig_pmd))
+				continue;
+		} else {
+			vmf.prealloc_pte = pte_alloc_one(mm);
+			if (!vmf.prealloc_pte)
+				break;
+		}
+
+		vmf.orig_pmd = orig_pmd;
+		rcu_read_lock();
+		vma->vm_ops->map_pages(&vmf, start_pgoff, end_pgoff);
+		rcu_read_unlock();
+
+		if (unlikely(vmf.prealloc_pte &&
+			     pmd_none(pmdp_get_lockless(vmf.pmd)))) {
+			pmd_install(mm, vmf.pmd, &vmf.prealloc_pte);
+			orig_pmd = pmdp_get_lockless(vmf.pmd);
+			if (pmd_present(orig_pmd) && !pmd_leaf(orig_pmd) &&
+			    !pmd_bad(orig_pmd)) {
+				vmf.orig_pmd = orig_pmd;
+				vmf.pte = NULL;
+				vmf.ptl = NULL;
+				rcu_read_lock();
+				vma->vm_ops->map_pages(&vmf, start_pgoff,
+						       end_pgoff);
+				rcu_read_unlock();
+			}
+		}
+
+		if (vmf.prealloc_pte) {
+			pte_free(mm, vmf.prealloc_pte);
+			vmf.prealloc_pte = NULL;
+		}
+	}
+}
+#endif
+
 /* Return true if we should do read fault-around, false otherwise */
 static inline bool should_fault_around(struct vm_fault *vmf)
 {
@@ -6014,6 +6236,9 @@ static inline bool should_fault_around(struct vm_fault *vmf)
 		return false;
 
 	if (uffd_disable_fault_around(vmf->vma))
+		return false;
+
+	if (vmf->vma->vm_flags & VM_RAND_READ)
 		return false;
 
 	/* A single page implies no faulting 'around' at all. */
@@ -6642,7 +6867,7 @@ unlock:
  * the result, the lock is not held on exit.  See filemap_fault()
  * and __folio_lock_or_retry().
  */
-static vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
+vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
 		unsigned long address, unsigned int flags)
 {
 	struct vm_fault vmf = {
@@ -6712,6 +6937,8 @@ retry_pud:
 	}
 
 	vmf.orig_pmd = pmdp_get_lockless(vmf.pmd);
+	if (macho_handle_shared_pmd_fault(&vmf, &ret))
+		return ret;
 	if (pmd_none(vmf.orig_pmd))
 		goto fallback;
 
@@ -6844,10 +7071,11 @@ static vm_fault_t sanitize_fault_flags(struct vm_area_struct *vma,
 		if (WARN_ON_ONCE(*flags & FAULT_FLAG_WRITE))
 			return VM_FAULT_SIGSEGV;
 		/*
-		 * FAULT_FLAG_UNSHARE only applies to COW mappings. Let's
-		 * just treat it like an ordinary read-fault otherwise.
+		 * A read-only pin can require unsharing an existing anonymous
+		 * page even after VM_MAYWRITE was revoked. Dropping UNSHARE
+		 * here would leave GUP retrying the same nonexclusive page.
 		 */
-		if (!vma_is_cow_mapping(vma))
+		if (!vma_may_have_anon_pages(vma))
 			*flags &= ~FAULT_FLAG_UNSHARE;
 	} else if (*flags & FAULT_FLAG_WRITE) {
 		/* Write faults on read-only mappings are impossible ... */

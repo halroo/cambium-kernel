@@ -578,6 +578,15 @@ static int bcm_flush(struct hci_uart *hu)
 	return 0;
 }
 
+static bool bcm_is_apple_acpi(const struct bcm_device *dev)
+{
+#ifdef CONFIG_ACPI
+	return dev && (dev->btpu || dev->btlp || dev->btpd);
+#else
+	return false;
+#endif
+}
+
 static int bcm_setup(struct hci_uart *hu)
 {
 	struct bcm_data *bcm = hu->priv;
@@ -595,7 +604,13 @@ static int bcm_setup(struct hci_uart *hu)
 	if (err)
 		return err;
 
-	if (!fw_load_done)
+	/*
+	 * Apple ACPI UART Bluetooth modules (e.g. BCM2E7C / BCM4364 on T2 Macs)
+	 * boot operational firmware directly from onboard serial flash without an
+	 * external .hcd PatchRAM file, so still switch to operational baudrate,
+	 * finalize BD_ADDR/quirks, and arm host wakeup IRQs when !fw_load_done.
+	 */
+	if (!fw_load_done && !bcm_is_apple_acpi(bcm->dev))
 		return 0;
 
 	/* Init speed if any */

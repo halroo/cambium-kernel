@@ -974,7 +974,13 @@ static int apple_probe(struct hid_device *hdev,
 		return ret;
 	}
 
-	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
+	if ((quirks & APPLE_MAGIC_BACKLIGHT) &&
+	    (!hdev->maxcollection ||
+	     hdev->collection[0].usage != HID_USAGE_MAGIC_BL))
+		return -ENODEV;
+
+	ret = hid_hw_start(hdev, (quirks & APPLE_MAGIC_BACKLIGHT) ?
+				 HID_CONNECT_DRIVER : HID_CONNECT_DEFAULT);
 	if (ret) {
 		hid_err(hdev, "hw start failed\n");
 		return ret;

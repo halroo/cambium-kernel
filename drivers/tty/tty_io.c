@@ -109,6 +109,7 @@
 
 #include <linux/kmod.h>
 #include <linux/nsproxy.h>
+#include <linux/darwin.h>
 #include "tty.h"
 
 #undef TTY_DEBUG_HANGUP
@@ -434,13 +435,13 @@ static __poll_t hung_up_tty_poll(struct file *filp, poll_table *wait)
 static long hung_up_tty_ioctl(struct file *file, unsigned int cmd,
 		unsigned long arg)
 {
-	return cmd == TIOCSPGRP ? -ENOTTY : -EIO;
+	return cmd == TIOCSPGRP || darwin_tty_file_revoked(file) ? -ENOTTY : -EIO;
 }
 
 static long hung_up_tty_compat_ioctl(struct file *file,
 				     unsigned int cmd, unsigned long arg)
 {
-	return cmd == TIOCSPGRP ? -ENOTTY : -EIO;
+	return hung_up_tty_ioctl(file, cmd, arg);
 }
 
 static int hung_up_tty_fasync(int fd, struct file *file, int on)
@@ -493,6 +494,23 @@ static const struct file_operations hung_up_tty_fops = {
 	.fasync		= hung_up_tty_fasync,
 };
 
+#ifdef CONFIG_BINFMT_MACHO
+static const struct file_operations revoked_tty_fops = {
+	.read_iter	= hung_up_tty_read,
+	.write_iter	= hung_up_tty_write,
+	.poll		= hung_up_tty_poll,
+	.unlocked_ioctl	= hung_up_tty_ioctl,
+	.compat_ioctl	= hung_up_tty_compat_ioctl,
+	.release	= tty_release,
+	.fasync		= hung_up_tty_fasync,
+};
+
+bool darwin_tty_file_revoked(const struct file *file)
+{
+	return READ_ONCE(file->f_op) == &revoked_tty_fops;
+}
+#endif
+
 static DEFINE_SPINLOCK(redirect_lock);
 static struct file *redirect;
 
@@ -544,6 +562,7 @@ static struct file *tty_release_redirect(struct tty_struct *tty)
  * __tty_hangup - actual handler for hangup events
  * @tty: tty device
  * @exit_session: if non-zero, signal all foreground group processes
+ * @dead_fops: operations installed on existing file descriptions
  *
  * This can be called by a "kworker" kernel thread. That is process synchronous
  * but doesn't hold any locks, so we need to make sure we have the appropriate
@@ -565,25 +584,33 @@ static struct file *tty_release_redirect(struct tty_struct *tty)
  *    * ->siglock to protect ->signal/->sighand
  *
  */
-static void __tty_hangup(struct tty_struct *tty, int exit_session)
+static int __tty_hangup(struct tty_struct *tty, int exit_session,
+			const struct file_operations *dead_fops)
 {
 	struct file *cons_filp = NULL;
 	struct file *filp, *f;
 	struct tty_file_private *priv;
 	int    closecount = 0, n;
+	int error = 0;
 	int refs;
 
 	if (!tty)
-		return;
+		return 0;
 
 	f = tty_release_redirect(tty);
 
 	tty_lock(tty);
 
-	if (test_bit(TTY_HUPPED, &tty->flags)) {
-		tty_unlock(tty);
-		return;
+	if (dead_fops != &hung_up_tty_fops) {
+		if (!tty->count) {
+			error = -ENXIO;
+			goto unlock;
+		}
+		if (list_empty(&tty->tty_files))
+			goto unlock;
 	}
+	if (test_bit(TTY_HUPPED, &tty->flags))
+		goto unlock;
 
 	/*
 	 * Some console devices aren't actually hung up for technical and
@@ -609,7 +636,7 @@ static void __tty_hangup(struct tty_struct *tty, int exit_session)
 			continue;
 		closecount++;
 		__tty_fasync(-1, filp, 0);	/* can't block */
-		filp->f_op = &hung_up_tty_fops;
+		WRITE_ONCE(filp->f_op, dead_fops);
 	}
 	spin_unlock(&tty->files_lock);
 
@@ -651,10 +678,12 @@ static void __tty_hangup(struct tty_struct *tty, int exit_session)
 	 */
 	set_bit(TTY_HUPPED, &tty->flags);
 	clear_bit(TTY_HUPPING, &tty->flags);
+unlock:
 	tty_unlock(tty);
 
 	if (f)
 		fput(f);
+	return error;
 }
 
 static void do_tty_hangup(struct work_struct *work)
@@ -662,7 +691,7 @@ static void do_tty_hangup(struct work_struct *work)
 	struct tty_struct *tty =
 		container_of(work, struct tty_struct, hangup_work);
 
-	__tty_hangup(tty, 0);
+	__tty_hangup(tty, 0, &hung_up_tty_fops);
 }
 
 /**
@@ -690,9 +719,16 @@ EXPORT_SYMBOL(tty_hangup);
 void tty_vhangup(struct tty_struct *tty)
 {
 	tty_debug_hangup(tty, "vhangup\n");
-	__tty_hangup(tty, 0);
+	__tty_hangup(tty, 0, &hung_up_tty_fops);
 }
 EXPORT_SYMBOL(tty_vhangup);
+
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_UNIX98_PTYS)
+int darwin_tty_revoke_slave(struct tty_struct *tty)
+{
+	return __tty_hangup(tty, 0, &revoked_tty_fops);
+}
+#endif
 
 
 /**
@@ -724,7 +760,7 @@ void tty_vhangup_self(void)
 void tty_vhangup_session(struct tty_struct *tty)
 {
 	tty_debug_hangup(tty, "session hangup\n");
-	__tty_hangup(tty, 1);
+	__tty_hangup(tty, 1, &hung_up_tty_fops);
 }
 
 /**
@@ -735,7 +771,16 @@ void tty_vhangup_session(struct tty_struct *tty)
  */
 int tty_hung_up_p(struct file *filp)
 {
-	return (filp && filp->f_op == &hung_up_tty_fops);
+	const struct file_operations *ops;
+
+	if (!filp)
+		return 0;
+	ops = READ_ONCE(filp->f_op);
+#ifdef CONFIG_BINFMT_MACHO
+	if (ops == &revoked_tty_fops)
+		return 1;
+#endif
+	return ops == &hung_up_tty_fops;
 }
 EXPORT_SYMBOL(tty_hung_up_p);
 
@@ -2132,6 +2177,14 @@ retry_open:
 		if (tty_hung_up_p(filp))
 			filp->f_op = &tty_fops;
 		goto retry_open;
+	}
+	if (tty->driver->type == TTY_DRIVER_TYPE_PTY &&
+	    tty->driver->subtype == PTY_TYPE_SLAVE &&
+	    test_bit(TTY_DARWIN_PTY, &tty->link->flags) &&
+	    test_bit(TTY_OTHER_CLOSED, &tty->flags)) {
+		filp->f_op = &hung_up_tty_fops;
+		tty_unlock(tty);
+		return 0;
 	}
 	clear_bit(TTY_HUPPED, &tty->flags);
 

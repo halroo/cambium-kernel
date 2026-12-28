@@ -20,6 +20,7 @@
 #include <linux/math64.h>
 #include <linux/string.h>
 #include <linux/compat.h>
+#include <linux/darwin.h>
 #include <sound/core.h>
 #include <sound/minors.h>
 #include <sound/pcm.h>
@@ -2459,6 +2460,7 @@ static int snd_pcm_oss_open_file(struct file *file,
 
 		pcm_oss_file->streams[idx] = substream;
 		snd_pcm_oss_init_substream(substream, &setup[idx], minor);
+		darwin_snd_pcm_oss_init_substream(file, substream, idx);
 	}
 	
 	if (!pcm_oss_file->streams[0] && !pcm_oss_file->streams[1]) {

@@ -489,20 +489,18 @@ static int ioctl_get_fs_sysfs_path(struct file *file, void __user *argp)
  * The LSM mailing list should also be notified of any command additions or
  * changes, as specific LSMs may be affected.
  */
-static int do_vfs_ioctl(struct file *filp, unsigned int fd,
-			unsigned int cmd, unsigned long arg)
+int do_vfs_ioctl(struct file *filp, unsigned int fd,
+		 unsigned int cmd, unsigned long arg)
 {
 	void __user *argp = (void __user *)arg;
 	struct inode *inode = file_inode(filp);
 
 	switch (cmd) {
 	case FIOCLEX:
-		set_close_on_exec(fd, 1);
-		return 0;
+		return set_close_on_exec(fd, 1);
 
 	case FIONCLEX:
-		set_close_on_exec(fd, 0);
-		return 0;
+		return set_close_on_exec(fd, 0);
 
 	case FIONBIO:
 		return ioctl_fionbio(filp, argp);

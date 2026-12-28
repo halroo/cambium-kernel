@@ -31,6 +31,11 @@
 
 #include <linux/ctype.h>
 #include <linux/mc146818rtc.h>
+#include <linux/acpi.h>
+#include <linux/mfd/macsmc.h>
+#include <linux/proc_fs.h>
+#include <linux/suspend.h>
+#include <linux/uaccess.h>
 #include <asm/realmode.h>
 #include <asm/x86_init.h>
 #include <asm/efi.h>
@@ -182,7 +187,71 @@ static const struct dmi_system_id reboot_dmi_table[] __initconst = {
 		},
 	},
 
-	/* Apple */
+	/* Apple T2 Macs require EFI Runtime ResetSystem to notify BridgeOS/SMC */
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 MacBookPro15",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookPro15"),
+		},
+	},
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 MacBookPro16",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookPro16"),
+		},
+	},
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 MacBookAir8",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookAir8"),
+		},
+	},
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 MacBookAir9",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MacBookAir9"),
+		},
+	},
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 Macmini8",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "Macmini8"),
+		},
+	},
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 MacPro7",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MacPro7"),
+		},
+	},
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 iMac20",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "iMac20"),
+		},
+	},
+	{
+		.callback = set_efi_reboot,
+		.ident = "Apple T2 iMacPro1",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Apple Inc."),
+			DMI_MATCH(DMI_PRODUCT_NAME, "iMacPro1"),
+		},
+	},
 	{	/* Handle problems with rebooting on Apple MacBook5 */
 		.callback = set_pci_reboot,
 		.ident = "Apple MacBook5",
@@ -558,6 +627,214 @@ void __attribute__((weak)) mach_reboot_fixups(void)
 {
 }
 
+#ifdef CONFIG_DARWIN_BAREMETAL_NO_POWEROFF
+#define RAW_SMC_DATA_PORT		0x300
+#define RAW_SMC_CMD_PORT		0x304
+#define RAW_SMC_STATUS_IB_CLOSED	0x02
+#define RAW_SMC_STATUS_BUSY		0x04
+#define RAW_SMC_MSG_READ_KEY		0x10
+#define RAW_SMC_MSG_WRITE_KEY		0x11
+
+static int baremetal_raw_smc_wait(u8 val, u8 mask)
+{
+	int loops;
+
+	for (loops = 0; loops < 10000; loops++) {
+		if ((inb(RAW_SMC_CMD_PORT) & mask) == val)
+			return 0;
+		udelay(100);
+	}
+	return -EIO;
+}
+
+static int baremetal_raw_smc_write_byte(u8 v)
+{
+	if (baremetal_raw_smc_wait(0, RAW_SMC_STATUS_IB_CLOSED))
+		return -EIO;
+	if (baremetal_raw_smc_wait(RAW_SMC_STATUS_BUSY, RAW_SMC_STATUS_BUSY))
+		return -EIO;
+	outb(v, RAW_SMC_DATA_PORT);
+	return 0;
+}
+
+static int baremetal_raw_smc_write_key(const char key[4], const u8 *data, u8 len)
+{
+	u8 i;
+
+	if (inb(RAW_SMC_CMD_PORT) == 0xff)
+		return -ENODEV;
+	if (baremetal_raw_smc_wait(0, RAW_SMC_STATUS_BUSY)) {
+		if (baremetal_raw_smc_wait(0, RAW_SMC_STATUS_IB_CLOSED))
+			return -EIO;
+		outb(RAW_SMC_MSG_READ_KEY, RAW_SMC_CMD_PORT);
+		if (baremetal_raw_smc_wait(0, RAW_SMC_STATUS_BUSY))
+			return -EIO;
+	}
+	if (baremetal_raw_smc_wait(0, RAW_SMC_STATUS_IB_CLOSED))
+		return -EIO;
+	outb(RAW_SMC_MSG_WRITE_KEY, RAW_SMC_CMD_PORT);
+	for (i = 0; i < 4; i++) {
+		if (baremetal_raw_smc_write_byte((u8)key[i]))
+			return -EIO;
+	}
+	if (baremetal_raw_smc_write_byte(len))
+		return -EIO;
+	for (i = 0; i < len; i++) {
+		if (baremetal_raw_smc_write_byte(data[i]))
+			return -EIO;
+	}
+	return baremetal_raw_smc_wait(0, RAW_SMC_STATUS_BUSY);
+}
+
+/*
+ * Pre-driver raw Apple SMC 0x300/0x304 watchdog reset fallback in case an
+ * early-boot panic occurs before macsmc-acpi / macsmc_wdt probes.
+ */
+static void baremetal_raw_applesmc_pio_reset(bool arm_oswd)
+{
+	static const u8 ten_sec_be[2] = { 0x00, 0x0a };
+	static const u8 force_restart = 0x02;
+
+	if (inb(RAW_SMC_CMD_PORT) == 0xff)
+		return;
+	(void)baremetal_raw_smc_write_key("NATi", ten_sec_be, 2);
+	(void)baremetal_raw_smc_write_key("NATJ", &force_restart, 1);
+	if (arm_oswd)
+		(void)baremetal_raw_smc_write_key("OSWD", ten_sec_be, 2);
+}
+
+static bool baremetal_guard_selftest_enabled;
+
+static int __init baremetal_guard_selftest_setup(char *str)
+{
+	baremetal_guard_selftest_enabled = true;
+	return 1;
+}
+__setup("baremetal.guard_selftest=1", baremetal_guard_selftest_setup);
+
+static int baremetal_dummy_smc_write(void *cookie, smc_key key,
+				     const void *buf, size_t size)
+{
+	int *calls = cookie;
+
+	(*calls)++;
+	return (int)size;
+}
+
+static const struct apple_smc_backend_ops baremetal_dummy_smc_ops = {
+	.write = baremetal_dummy_smc_write,
+	.write_atomic = baremetal_dummy_smc_write,
+};
+
+static int baremetal_test_smc_and_sleep_guards(void)
+{
+	int calls = 0;
+	struct apple_smc smc = {
+		.be = &baremetal_dummy_smc_ops,
+		.be_cookie = &calls,
+	};
+
+	mutex_init(&smc.mutex);
+	spin_lock_init(&smc.lock);
+
+	int s1 = pm_suspend(PM_SUSPEND_TO_IDLE);
+	int s3 = pm_suspend(PM_SUSPEND_MEM);
+	int s4 = hibernate();
+
+	if ((s1 != -EPERM && s1 != -ENOSYS) ||
+	    (s3 != -EPERM && s3 != -ENOSYS) ||
+	    (s4 != -EPERM && s4 != -ENOSYS))
+		return -EUCLEAN;
+
+	if (apple_smc_write_u32(&smc, SMC_KEY(MBSE), SMC_KEY(off1)) != -EPERM ||
+	    apple_smc_write_u32_atomic(&smc, SMC_KEY(MBSE), SMC_KEY(offw)) != -EPERM ||
+	    apple_smc_write_u32(&smc, SMC_KEY(MBSE), SMC_KEY(susp)) != -EPERM ||
+	    apple_smc_write_u8(&smc, SMC_KEY(CH0I), 1) != -EPERM ||
+	    apple_smc_write_u8(&smc, SMC_KEY(CH0C), 1) != -EPERM ||
+	    apple_smc_write_u32(&smc, SMC_KEY(CHTE), 1) != -EPERM ||
+	    apple_smc_write_u16(&smc, SMC_KEY(OSWD), 0) != -EPERM ||
+	    apple_smc_write_u16_atomic(&smc, SMC_KEY(OSWD), 0) != -EPERM ||
+	    calls != 0)
+		return -EBADE;
+
+	if (apple_smc_write_u8(&smc, SMC_KEY(CH0I), 0) != 1 ||
+	    apple_smc_write_u16(&smc, SMC_KEY(OSWD), (u16)(25 << 8)) != 2 ||
+	    apple_smc_write_u32_atomic(&smc, SMC_KEY(MBSE), SMC_KEY(phra)) != 4 ||
+	    calls != 3)
+		return -EIO;
+
+	return 0;
+}
+
+static ssize_t baremetal_guard_selftest_write(struct file *file,
+					      const char __user *ubuf,
+					      size_t count, loff_t *ppos)
+{
+	char cmd[32];
+	size_t n = min(count, sizeof(cmd) - 1);
+
+	if (copy_from_user(cmd, ubuf, n))
+		return -EFAULT;
+	cmd[n] = '\0';
+	strim(cmd);
+
+	if (!strcmp(cmd, "io_cf9")) {
+		volatile u16 p_cf9 = 0xcf9;
+		volatile u16 p_cf8 = 0xcf8;
+
+		outb(0x02, p_cf9);
+		outb(0x06, p_cf9);
+		outb(0x0e, p_cf9);
+		outw(0x0e00, p_cf8);
+		outl(0x0e, p_cf9);
+	} else if (!strcmp(cmd, "io_kbd")) {
+		volatile u16 p_kbd = 0x64;
+
+		outb(0xfe, p_kbd);
+	} else if (!strcmp(cmd, "acpi_osl")) {
+		acpi_os_write_port(0xcf9, 0x06, 8);
+		acpi_os_write_port(0x64, 0xfe, 8);
+		if (acpi_gbl_FADT.xpm1a_control_block.address)
+			acpi_os_write_port(acpi_gbl_FADT.xpm1a_control_block.address,
+					   0x2000 | (5U << 10), 16);
+	} else if (!strcmp(cmd, "acpi_sleep")) {
+		(void)acpi_enter_sleep_state_prep(ACPI_STATE_S5);
+		(void)acpi_enter_sleep_state(ACPI_STATE_S5);
+		(void)acpi_reset();
+		acpi_reboot();
+	} else if (!strcmp(cmd, "efi_reset")) {
+		efi_reboot(REBOOT_COLD, NULL);
+		if (efi.reset_system) {
+			efi.reset_system(EFI_RESET_SHUTDOWN, EFI_SUCCESS, 0, NULL);
+			efi.reset_system(EFI_RESET_COLD, EFI_SUCCESS, 0, NULL);
+		}
+	} else if (!strcmp(cmd, "smc_sleep_guard")) {
+		int err = baremetal_test_smc_and_sleep_guards();
+
+		if (err)
+			return err;
+	} else {
+		return -EINVAL;
+	}
+
+	pr_emerg("BAREMETAL_HW_GUARD_SELFTEST_OK %s\n", cmd);
+	return count;
+}
+
+static const struct proc_ops baremetal_guard_selftest_ops = {
+	.proc_write = baremetal_guard_selftest_write,
+};
+
+static int __init baremetal_guard_selftest_init(void)
+{
+	if (baremetal_guard_selftest_enabled)
+		proc_create("baremetal_hw_guard_selftest", 0200, NULL,
+			    &baremetal_guard_selftest_ops);
+	return 0;
+}
+late_initcall(baremetal_guard_selftest_init);
+#endif /* CONFIG_DARWIN_BAREMETAL_NO_POWEROFF */
+
 /*
  * To the best of our knowledge Windows compatible x86 hardware expects
  * the following on reboot:
@@ -587,6 +864,36 @@ static void native_machine_emergency_restart(void)
 	if (reboot_emergency)
 		emergency_reboot_disable_virtualization();
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		/*
+		 * Always disable local interrupts and shoot down all secondary CPUs
+		 * via NMI (even when CONFIG_KVM_X86 is unset) before touching Apple
+		 * SMC registers so background hwmon/battery threads on other CPUs
+		 * cannot collide with atomic SMC watchdog reset writes.
+		 *
+		 * Never invoke efi_reboot(), acpi_reboot() (FACP RESET_REG = 0xcf9),
+		 * port 0xcf9, i8042 0x64, or triple-fault on bare-metal Apple T2
+		 * hardware: all drop T2 BridgeOS into S5 shutdown. Exclusively drive
+		 * registered hardware watchdog restart handlers (macsmc_wdt at prio
+		 * 255), falling back to raw Apple SMC PIO 0x300/0x304 if an early-boot
+		 * panic occurred before macsmc_wdt registered.
+		 */
+		local_irq_disable();
+		if (reboot_emergency)
+			nmi_shootdown_cpus_on_restart();
+		for (attempt = 0; ; attempt++) {
+			do_kernel_restart(NULL);
+#ifdef CONFIG_DARWIN_BAREMETAL_NO_POWEROFF
+			(void)apple_smc_emergency_reset(attempt == 0);
+			baremetal_raw_applesmc_pio_reset(attempt == 0);
+#endif
+			pr_emerg("baremetal-hw-guard: waiting for hardware watchdog reset (pass=%d)\n",
+				 attempt);
+			for (i = 0; i < 25000; i++)
+				udelay(1000);
+		}
+	}
+
 	tboot_shutdown(TB_SHUTDOWN_REBOOT);
 
 	/* Tell the BIOS if we want cold or warm reboot */
@@ -606,7 +913,8 @@ static void native_machine_emergency_restart(void)
 		/* Could also try the reset bit in the Hammer NB */
 		switch (reboot_type) {
 		case BOOT_ACPI:
-			acpi_reboot();
+			if (!IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+				acpi_reboot();
 			reboot_type = BOOT_KBD;
 			break;
 
@@ -628,7 +936,8 @@ static void native_machine_emergency_restart(void)
 			break;
 
 		case BOOT_EFI:
-			efi_reboot(reboot_mode, NULL);
+			if (!IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+				efi_reboot(reboot_mode, NULL);
 			reboot_type = BOOT_BIOS;
 			break;
 
@@ -644,7 +953,7 @@ static void native_machine_emergency_restart(void)
 			fallthrough;
 
 		case BOOT_CF9_SAFE:
-			if (port_cf9_safe) {
+			if (port_cf9_safe && !IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
 				u8 reboot_code = reboot_mode == REBOOT_WARM ?  0x06 : 0x0E;
 				u8 cf9 = inb(0xcf9) & ~reboot_code;
 				outb(cf9|2, 0xcf9); /* Request hard reset */
@@ -657,6 +966,11 @@ static void native_machine_emergency_restart(void)
 			break;
 
 		case BOOT_TRIPLE:
+			if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+				for (i = 0; i < 5000; i++)
+					udelay(1000);
+				break;
+			}
 			idt_invalidate();
 			__asm__ __volatile__("int3");
 
@@ -728,6 +1042,9 @@ static void native_machine_restart(char *command)
 {
 	pr_notice("machine restart\n");
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		__machine_emergency_restart(1);
+
 	if (!reboot_force)
 		machine_shutdown();
 
@@ -738,6 +1055,10 @@ static void native_machine_restart(char *command)
 
 static void native_machine_halt(void)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-guard: native_machine_halt intercepted, forcing emergency restart\n");
+		__machine_emergency_restart(1);
+	}
 	/* Stop other cpus and apics */
 	machine_shutdown();
 
@@ -748,6 +1069,10 @@ static void native_machine_halt(void)
 
 static void native_machine_power_off(void)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-guard: native_machine_power_off intercepted, forcing emergency restart\n");
+		__machine_emergency_restart(1);
+	}
 	if (kernel_can_power_off()) {
 		if (!reboot_force)
 			machine_shutdown();

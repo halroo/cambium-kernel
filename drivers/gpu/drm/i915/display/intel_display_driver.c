@@ -9,6 +9,7 @@
 
 #include <linux/vga_switcheroo.h>
 #include <acpi/video.h>
+#include <drm/clients/drm_client_setup.h>
 #include <drm/display/drm_dp_mst_helper.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_client_event.h>
@@ -590,6 +591,9 @@ void intel_display_driver_register(struct intel_display *display)
 	intel_hpd_poll_disable(display);
 
 	intel_fbdev_setup(display);
+#if !defined(CONFIG_DRM_FBDEV_EMULATION) && defined(CONFIG_DRM_CLIENT_SETUP)
+	drm_client_setup_with_color_mode(display->drm, 32);
+#endif
 
 	intel_display_device_info_print(DISPLAY_INFO(display),
 					DISPLAY_RUNTIME_INFO(display), &p);

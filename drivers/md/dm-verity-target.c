@@ -30,7 +30,7 @@
 #define DM_VERITY_ENV_VAR_NAME		"DM_VERITY_ERR_BLOCK_NR"
 
 #define DM_VERITY_DEFAULT_PREFETCH_SIZE	262144
-#define DM_VERITY_USE_BH_DEFAULT_BYTES	8192
+#define DM_VERITY_USE_BH_DEFAULT_BYTES	262144
 
 #define DM_VERITY_MAX_CORRUPTED_ERRS	100
 
@@ -54,7 +54,7 @@ static unsigned int dm_verity_use_bh_bytes[4] = {
 	DM_VERITY_USE_BH_DEFAULT_BYTES,	// IOPRIO_CLASS_NONE
 	DM_VERITY_USE_BH_DEFAULT_BYTES,	// IOPRIO_CLASS_RT
 	DM_VERITY_USE_BH_DEFAULT_BYTES,	// IOPRIO_CLASS_BE
-	0				// IOPRIO_CLASS_IDLE
+	DM_VERITY_USE_BH_DEFAULT_BYTES	// IOPRIO_CLASS_IDLE
 };
 
 module_param_array_named(use_bh_bytes, dm_verity_use_bh_bytes, uint, NULL, 0644);
@@ -762,6 +762,39 @@ static void verity_submit_prefetch(struct dm_verity *v, struct dm_verity_io *io,
 			n_blocks--;
 		if (!n_blocks)
 			return;
+	}
+
+	if (!n_blocks)
+		return;
+
+	if (likely(v->levels)) {
+		sector_t h_start, h_end;
+		unsigned int off;
+
+		verity_hash_at_level(v, block, 0, &h_start, &off);
+		verity_hash_at_level(v, block + n_blocks - 1, 0, &h_end, &off);
+		if (h_end >= h_start && h_end - h_start <= 4) {
+			bool all_warm = true;
+
+			for (sector_t h = h_start; h <= h_end; h++) {
+				struct dm_buffer *buf;
+				struct buffer_aux *aux;
+				void *data = dm_bufio_get(v->bufio, h, &buf);
+				int verified = 0;
+
+				if (!IS_ERR_OR_NULL(data)) {
+					aux = dm_bufio_get_aux_data(buf);
+					verified = READ_ONCE(aux->hash_verified);
+					dm_bufio_release(buf);
+				}
+				if (!verified) {
+					all_warm = false;
+					break;
+				}
+			}
+			if (all_warm)
+				return;
+		}
 	}
 
 	pw = kmalloc_obj(struct dm_verity_prefetch_work,
@@ -1709,6 +1742,26 @@ int dm_verity_get_root_digest(struct dm_target *ti, u8 **root_digest, unsigned i
 	if (*root_digest == NULL)
 		return -ENOMEM;
 
+	*digest_size = v->digest_size;
+
+	return 0;
+}
+
+/*
+ * Borrow the root digest of a verity target without copying.
+ *
+ * The returned pointer remains valid while the caller holds a live DM table
+ * reference (e.g. via dm_get_live_table()).
+ */
+int dm_verity_peek_root_digest(struct dm_target *ti, const u8 **root_digest,
+			       unsigned int *digest_size)
+{
+	struct dm_verity *v = ti->private;
+
+	if (!dm_is_verity_target(ti))
+		return -EINVAL;
+
+	*root_digest = v->root_digest;
 	*digest_size = v->digest_size;
 
 	return 0;

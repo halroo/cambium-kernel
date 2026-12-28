@@ -691,25 +691,24 @@ fifo_pipe_write(struct kiocb *iocb, struct iov_iter *from)
 	return ret;
 }
 
+unsigned int pipe_readable_bytes(struct pipe_inode_info *pipe)
+{
+	unsigned int tail, count = 0;
+
+	mutex_lock(&pipe->mutex);
+	for (tail = pipe->tail; !pipe_empty(pipe->head, tail); tail++)
+		count += pipe_buf(pipe, tail)->len;
+	mutex_unlock(&pipe->mutex);
+	return count;
+}
+
 static long pipe_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct pipe_inode_info *pipe = filp->private_data;
-	unsigned int count, head, tail;
 
 	switch (cmd) {
 	case FIONREAD:
-		mutex_lock(&pipe->mutex);
-		count = 0;
-		head = pipe->head;
-		tail = pipe->tail;
-
-		while (!pipe_empty(head, tail)) {
-			count += pipe_buf(pipe, tail)->len;
-			tail++;
-		}
-		mutex_unlock(&pipe->mutex);
-
-		return put_user(count, (int __user *)arg);
+		return put_user(pipe_readable_bytes(pipe), (int __user *)arg);
 
 #ifdef CONFIG_WATCH_QUEUE
 	case IOC_WATCH_QUEUE_SET_SIZE: {

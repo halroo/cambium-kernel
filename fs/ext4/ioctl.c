@@ -1114,6 +1114,15 @@ static int ext4_ioctl_checkpoint(struct file *filp, unsigned long arg)
 	return err;
 }
 
+int ext4_set_fslabel(struct super_block *sb, const char *label)
+{
+	char padded[EXT4_LABEL_MAX + 1];
+
+	if (strscpy_pad(padded, label, sizeof(padded)) < 0)
+		return -EINVAL;
+	return ext4_update_superblocks_fn(sb, ext4_sb_setlabel, padded);
+}
+
 static int ext4_ioctl_setlabel(struct file *filp, const char __user *user_label)
 {
 	size_t len;
@@ -1136,36 +1145,34 @@ static int ext4_ioctl_setlabel(struct file *filp, const char __user *user_label)
 	if (len > EXT4_LABEL_MAX)
 		return -EINVAL;
 
-	/*
-	 * Clear the buffer after the new label
-	 */
-	memset(new_label + len, 0, EXT4_LABEL_MAX - len);
-
 	ret = mnt_want_write_file(filp);
 	if (ret)
 		return ret;
 
-	ret = ext4_update_superblocks_fn(sb, ext4_sb_setlabel, new_label);
+	ret = ext4_set_fslabel(sb, new_label);
 
 	mnt_drop_write_file(filp);
 	return ret;
 }
 
-static int ext4_ioctl_getlabel(struct ext4_sb_info *sbi, char __user *user_label)
+int ext4_get_fslabel(struct super_block *sb, char *label)
+{
+	struct ext4_sb_info *sbi = EXT4_SB(sb);
+	char snapshot[EXT4_LABEL_MAX + 1];
+
+	BUILD_BUG_ON(EXT4_LABEL_MAX >= FSLABEL_MAX);
+	lock_buffer(sbi->s_sbh);
+	memtostr_pad(snapshot, sbi->s_es->s_volume_name);
+	unlock_buffer(sbi->s_sbh);
+	memcpy(label, snapshot, sizeof(snapshot));
+	return 0;
+}
+
+static int ext4_ioctl_getlabel(struct super_block *sb, char __user *user_label)
 {
 	char label[EXT4_LABEL_MAX + 1];
 
-	/*
-	 * EXT4_LABEL_MAX must always be smaller than FSLABEL_MAX because
-	 * FSLABEL_MAX must include terminating null byte, while s_volume_name
-	 * does not have to.
-	 */
-	BUILD_BUG_ON(EXT4_LABEL_MAX >= FSLABEL_MAX);
-
-	lock_buffer(sbi->s_sbh);
-	memtostr_pad(label, sbi->s_es->s_volume_name);
-	unlock_buffer(sbi->s_sbh);
-
+	ext4_get_fslabel(sb, label);
 	if (copy_to_user(user_label, label, sizeof(label)))
 		return -EFAULT;
 	return 0;
@@ -1907,7 +1914,7 @@ resizefs_out:
 		return ext4_ioctl_checkpoint(filp, arg);
 
 	case FS_IOC_GETFSLABEL:
-		return ext4_ioctl_getlabel(EXT4_SB(sb), (void __user *)arg);
+		return ext4_ioctl_getlabel(sb, (void __user *)arg);
 
 	case FS_IOC_SETFSLABEL:
 		return ext4_ioctl_setlabel(filp,

@@ -26,6 +26,7 @@ struct fscrypt_operations;
 struct fsnotify_sb_info;
 struct fsverity_operations;
 struct kstatfs;
+struct darwin_sb;
 struct mount;
 struct mtd_info;
 struct quotactl_ops;
@@ -100,6 +101,8 @@ struct super_operations {
 			  const void *owner);
 	int (*unfreeze_fs)(struct super_block *sb);
 	int (*statfs)(struct dentry *dentry, struct kstatfs *kstatfs);
+	int (*get_fslabel)(struct super_block *sb, char *label);
+	int (*set_fslabel)(struct super_block *sb, const char *label);
 	void (*umount_begin)(struct super_block *sb);
 
 	int (*show_options)(struct seq_file *seq, struct dentry *dentry);
@@ -140,6 +143,9 @@ struct super_block {
 	unsigned long				s_blocksize;
 	loff_t					s_maxbytes;	/* Max file size */
 	struct file_system_type			*s_type;
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_sb			*s_darwin;
+#endif
 	const struct super_operations		*s_op;
 	const struct dquot_operations		*dq_op;
 	const struct quotactl_ops		*s_qcop;
@@ -352,5 +358,9 @@ struct super_block {
 #define SB_I_NOIDMAP	0x00002000	/* No idmapped mounts on this superblock */
 #define SB_I_ALLOW_HSM	0x00004000	/* Allow HSM events on this superblock */
 #define SB_I_NO_DATA_INTEGRITY	0x00008000 /* fs cannot guarantee data persistence on sync */
+#define SB_I_MACHO_BSD_FLAGS	0x00010000 /* supports persistent Darwin BSD flags */
+#define SB_I_SETTABLE_BTIME	0x00020000 /* ->setattr handles ATTR_BTIME */
+#define SB_I_DARWIN_SHM		0x00040000 /* private Darwin POSIX shm backing */
+#define SB_I_MACHO_IGNORE_OWNERSHIP 0x00080000 /* Darwin MNT_IGNORE_OWNERSHIP */
 
 #endif /* _LINUX_FS_SUPER_TYPES_H */

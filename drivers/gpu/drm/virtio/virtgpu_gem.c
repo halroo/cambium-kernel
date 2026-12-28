@@ -105,6 +105,7 @@ int virtio_gpu_gem_object_open(struct drm_gem_object *obj,
 	struct virtio_gpu_device *vgdev = obj->dev->dev_private;
 	struct virtio_gpu_fpriv *vfpriv = file->driver_priv;
 	struct virtio_gpu_object_array *objs;
+	int ret = 0;
 
 	if (!vgdev->has_virgl_3d)
 		goto out_notify;
@@ -112,8 +113,11 @@ int virtio_gpu_gem_object_open(struct drm_gem_object *obj,
 	/* the context might still be missing when the first ioctl is
 	 * DRM_IOCTL_MODE_CREATE_DUMB or DRM_IOCTL_PRIME_FD_TO_HANDLE
 	 */
-	if (!vgdev->has_context_init)
-		virtio_gpu_create_context(obj->dev, file);
+	if (!vgdev->has_context_init) {
+		ret = virtio_gpu_create_context(obj->dev, file);
+		if (ret)
+			return ret;
+	}
 
 	if (vfpriv->context_created) {
 		objs = virtio_gpu_array_alloc(1);
@@ -121,12 +125,12 @@ int virtio_gpu_gem_object_open(struct drm_gem_object *obj,
 			return -ENOMEM;
 		virtio_gpu_array_add_obj(objs, obj);
 
-		virtio_gpu_cmd_context_attach_resource(vgdev, vfpriv->ctx_id, objs);
+		ret = virtio_gpu_cmd_context_attach_resource(vgdev, vfpriv->ctx_id, objs);
 	}
 
 out_notify:
 	virtio_gpu_notify(vgdev);
-	return 0;
+	return ret;
 }
 
 void virtio_gpu_gem_object_close(struct drm_gem_object *obj,
@@ -156,7 +160,7 @@ struct virtio_gpu_object_array *virtio_gpu_panic_array_alloc(void)
 {
 	struct virtio_gpu_object_array *objs;
 
-	objs = kmalloc_obj(struct virtio_gpu_object_array, GFP_ATOMIC);
+	objs = kmalloc_flex(*objs, objs, 1, GFP_ATOMIC);
 	if (!objs)
 		return NULL;
 

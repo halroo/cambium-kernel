@@ -328,7 +328,7 @@ static void virtsnd_pcm_msg_complete(struct virtio_pcm_msg *msg,
 			bytes_to_frames(runtime,
 					le32_to_cpu(msg->status.latency_bytes));
 
-		schedule_work(&vss->elapsed_period);
+		queue_work(system_highpri_wq, &vss->elapsed_period);
 	} else if (!vss->msg_count) {
 		wake_up_all(&vss->msg_empty);
 	}

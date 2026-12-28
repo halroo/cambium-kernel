@@ -28,6 +28,8 @@
 #include <linux/fdtable.h>
 #include <linux/fs.h>
 #include <linux/rcupdate.h>
+
+#include "internal.h"
 #include <linux/hrtimer.h>
 #include <linux/freezer.h>
 #include <net/busy_poll.h>
@@ -231,7 +233,7 @@ static void __pollwait(struct file *filp, wait_queue_head_t *wait_address,
 	add_wait_queue(wait_address, &entry->wait);
 }
 
-static int poll_schedule_timeout(struct poll_wqueues *pwq, int state,
+int poll_schedule_timeout(struct poll_wqueues *pwq, int state,
 			  ktime_t *expires, unsigned long slack)
 {
 	int rc = -EINTR;
@@ -368,10 +370,7 @@ sticky:
  * Scalable version of the fd_set.
  */
 
-typedef struct {
-	unsigned long *in, *out, *ex;
-	unsigned long *res_in, *res_out, *res_ex;
-} fd_set_bits;
+/* fd_set_bits is defined in fs/internal.h */
 
 /*
  * How many longwords for "nr" bits?
@@ -480,7 +479,7 @@ static inline __poll_t select_poll_one(int fd, poll_table *wait, unsigned long i
 	return vfs_poll(fd_file(f), wait);
 }
 
-static noinline_for_stack int do_select(int n, fd_set_bits *fds, struct timespec64 *end_time)
+noinline_for_stack int do_select(int n, fd_set_bits *fds, struct timespec64 *end_time)
 {
 	ktime_t expire, *to = NULL;
 	struct poll_wqueues table;

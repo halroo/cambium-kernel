@@ -1,0 +1,83 @@
+/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
+#ifndef _FS_MACHO_LEDGER_TEMPLATE_H
+#define _FS_MACHO_LEDGER_TEMPLATE_H
+
+struct macho_ledger_template_entry {
+	char name[32];
+	char group[32];
+	char units[32];
+};
+
+/* Public LEDGER_TEMPLATE_INFO rows in the macOS 25F71 x86-64 ABI order. */
+static const struct macho_ledger_template_entry macho_ledger_template[] = {
+	{ "cpu_time", "sched", "ns" },
+	{ "tkm_private", "physmem", "bytes" },
+	{ "tkm_shared", "physmem", "bytes" },
+	{ "phys_mem", "physmem", "bytes" },
+	{ "wired_mem", "physmem", "bytes" },
+	{ "internal", "physmem", "bytes" },
+	{ "external", "physmem", "bytes" },
+	{ "reusable", "physmem", "bytes" },
+	{ "internal_compressed", "physmem", "bytes" },
+	{ "iokit_mapped", "mappings", "bytes" },
+	{ "alternate_accounting", "physmem", "bytes" },
+	{ "alternate_accounting_compressed", "physmem", "bytes" },
+	{ "conclave_mem", "physmem", "bytes" },
+	{ "phys_footprint", "physmem", "bytes" },
+	{ "memorystatus_dirty_time", "physmem", "ns" },
+	{ "page_table", "physmem", "bytes" },
+	{ "pages_grabbed", "physmem", "count" },
+	{ "pages_grabbed_kern", "physmem", "count" },
+	{ "pages_grabbed_iopl", "physmem", "count" },
+	{ "pages_grabbed_upl", "physmem", "count" },
+	{ "purgeable_volatile", "physmem", "bytes" },
+	{ "purgeable_nonvolatile", "physmem", "bytes" },
+	{ "purgeable_volatile_compress", "physmem", "bytes" },
+	{ "purgeable_nonvolatile_compress", "physmem", "bytes" },
+	{ "tagged_nofootprint", "physmem", "bytes" },
+	{ "tagged_footprint", "physmem", "bytes" },
+	{ "tagged_nofootprint_compressed", "physmem", "bytes" },
+	{ "tagged_footprint_compressed", "physmem", "bytes" },
+	{ "network_volatile", "physmem", "bytes" },
+	{ "network_nonvolatile", "physmem", "bytes" },
+	{ "network_volatile_compressed", "physmem", "bytes" },
+	{ "network_nonvolatile_compressed", "physmem", "bytes" },
+	{ "media_nofootprint", "physmem", "bytes" },
+	{ "media_footprint", "physmem", "bytes" },
+	{ "media_nofootprint_compressed", "physmem", "bytes" },
+	{ "media_footprint_compressed", "physmem", "bytes" },
+	{ "graphics_nofootprint", "physmem", "bytes" },
+	{ "graphics_footprint", "physmem", "bytes" },
+	{ "graphics_nofootprint_compressed", "physmem", "bytes" },
+	{ "graphics_footprint_compressed", "physmem", "bytes" },
+	{ "neural_nofootprint", "physmem", "bytes" },
+	{ "neural_footprint", "physmem", "bytes" },
+	{ "neural_nofootprint_compressed", "physmem", "bytes" },
+	{ "neural_footprint_compressed", "physmem", "bytes" },
+	{ "neural_nofootprint_total", "physmem", "bytes" },
+	{ "swapins", "physmem", "bytes" },
+	{ "est_reclaimable", "virtmem", "bytes" },
+	{ "platform_idle_wakeups", "power", "count" },
+	{ "interrupt_wakeups", "power", "count" },
+	{ "SFI_CLASS_APP_NAP", "sfi", "MATUs" },
+	{ "SFI_CLASS_DARWIN_BG", "sfi", "MATUs" },
+	{ "SFI_CLASS_DEFAULT", "sfi", "MATUs" },
+	{ "SFI_CLASS_LEGACY", "sfi", "MATUs" },
+	{ "SFI_CLASS_MAINTENANCE", "sfi", "MATUs" },
+	{ "SFI_CLASS_MANAGED", "sfi", "MATUs" },
+	{ "SFI_CLASS_OPTED_OUT", "sfi", "MATUs" },
+	{ "SFI_CLASS_USER_INITIATED", "sfi", "MATUs" },
+	{ "SFI_CLASS_USER_INTERACTIVE", "sfi", "MATUs" },
+	{ "SFI_CLASS_UTILITY", "sfi", "MATUs" },
+	{ "SFI_CLASS_RUNAWAY_MITIGATION", "sfi", "MATUs" },
+	{ "cpu_time_billed_to_me", "sched", "ns" },
+	{ "cpu_time_billed_to_others", "sched", "ns" },
+	{ "energy_billed_to_me", "power", "nj" },
+	{ "energy_billed_to_others", "power", "nj" },
+	{ "physical_writes", "res", "bytes" },
+	{ "logical_writes", "res", "bytes" },
+	{ "logical_writes_to_external", "res", "bytes" },
+	{ "fs_metadata_writes", "res", "bytes" },
+};
+
+#endif /* _FS_MACHO_LEDGER_TEMPLATE_H */

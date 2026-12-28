@@ -329,13 +329,24 @@ static int virtio_gpu_prepare_imported_obj(struct drm_plane *plane,
 		return ret;
 	}
 
+	if (bo->mapping_invalidated) {
+		ret = virtgpu_dma_buf_unmap(bo);
+		if (ret)
+			goto err;
+	}
+
 	if (!bo->sgt) {
 		ret = virtgpu_dma_buf_import_sgt(&ents, &nents,
 						 bo, attach);
 		if (ret)
 			goto err;
 
-		virtio_gpu_object_attach(vgdev, bo, ents, nents);
+		ret = virtio_gpu_object_attach(vgdev, bo, ents, nents);
+		if (ret) {
+			dma_buf_unmap_attachment(attach, bo->sgt, DMA_BIDIRECTIONAL);
+			bo->sgt = NULL;
+			goto err;
+		}
 	}
 
 	dma_resv_unlock(resv);
@@ -467,11 +478,10 @@ static void virtio_gpu_cursor_plane_update(struct drm_plane *plane,
 			virtio_gpu_array_put_free(objs);
 			return;
 		}
-		virtio_gpu_cmd_transfer_to_host_2d
-			(vgdev, 0,
-			 plane->state->crtc_w,
-			 plane->state->crtc_h,
-			 0, 0, objs, vgplane_st->fence);
+		if (virtio_gpu_cmd_transfer_to_host_2d(vgdev, 0, plane->state->crtc_w,
+						       plane->state->crtc_h, 0, 0, objs,
+						       vgplane_st->fence))
+			return;
 		virtio_gpu_notify(vgdev);
 		dma_fence_wait(&vgplane_st->fence->f, true);
 	}

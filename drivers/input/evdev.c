@@ -24,35 +24,9 @@
 #include <linux/nospec.h>
 #include <linux/device.h>
 #include <linux/cdev.h>
+#include <linux/darwin.h>
 #include "input-compat.h"
-
-struct evdev {
-	int open;
-	struct input_handle handle;
-	struct evdev_client __rcu *grab;
-	struct list_head client_list;
-	spinlock_t client_lock; /* protects client_list */
-	struct mutex mutex;
-	struct device dev;
-	struct cdev cdev;
-	bool exist;
-};
-
-struct evdev_client {
-	unsigned int head;
-	unsigned int tail;
-	unsigned int packet_head; /* [future] position of the first element of next packet */
-	spinlock_t buffer_lock; /* protects access to buffer, head and tail */
-	wait_queue_head_t wait;
-	struct fasync_struct *fasync;
-	struct evdev *evdev;
-	struct list_head node;
-	enum input_clock_type clk_type;
-	bool revoked;
-	unsigned long *evmasks[EV_CNT];
-	unsigned int bufsize;
-	struct input_event buffer[] __counted_by(bufsize);
-};
+#include "evdev_internal.h"
 
 static size_t evdev_get_mask_cnt(unsigned int type)
 {
@@ -447,6 +421,7 @@ static int evdev_release(struct inode *inode, struct file *file)
 	for (i = 0; i < EV_CNT; ++i)
 		bitmap_free(client->evmasks[i]);
 
+	darwin_evdev_release(client);
 	kvfree(client);
 
 	evdev_close_device(evdev);
@@ -478,12 +453,18 @@ static int evdev_open(struct inode *inode, struct file *file)
 	client->bufsize = bufsize;
 	spin_lock_init(&client->buffer_lock);
 	client->evdev = evdev;
+	error = darwin_evdev_open(client, file);
+	if (error) {
+		kvfree(client);
+		return error;
+	}
 	evdev_attach_client(evdev, client);
 
 	error = evdev_open_device(evdev);
 	if (error)
 		goto err_free_client;
 
+	darwin_evdev_sync(client);
 	file->private_data = client;
 	stream_open(inode, file);
 
@@ -491,6 +472,7 @@ static int evdev_open(struct inode *inode, struct file *file)
 
  err_free_client:
 	evdev_detach_client(evdev, client);
+	darwin_evdev_release(client);
 	kvfree(client);
 	return error;
 }
@@ -540,24 +522,6 @@ static ssize_t evdev_write(struct file *file, const char __user *buffer,
 	return retval;
 }
 
-static int evdev_fetch_next_event(struct evdev_client *client,
-				  struct input_event *event)
-{
-	int have_event;
-
-	spin_lock_irq(&client->buffer_lock);
-
-	have_event = client->packet_head != client->tail;
-	if (have_event) {
-		*event = client->buffer[client->tail++];
-		client->tail &= client->bufsize - 1;
-	}
-
-	spin_unlock_irq(&client->buffer_lock);
-
-	return have_event;
-}
-
 static ssize_t evdev_read(struct file *file, char __user *buffer,
 			  size_t count, loff_t *ppos)
 {
@@ -567,6 +531,8 @@ static ssize_t evdev_read(struct file *file, char __user *buffer,
 	size_t read = 0;
 	int error;
 
+	if (unlikely(darwin_evdev_active(client)))
+		return darwin_evdev_read(client, buffer, count);
 	if (count != 0 && count < input_event_size())
 		return -EINVAL;
 

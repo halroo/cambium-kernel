@@ -26,7 +26,7 @@ MODULE_LICENSE("GPL");
 
 static LIST_HEAD(snd_pcm_devices);
 static DEFINE_MUTEX(register_mutex);
-#if IS_ENABLED(CONFIG_SND_PCM_OSS)
+#if IS_ENABLED(CONFIG_SND_PCM_OSS) || IS_ENABLED(CONFIG_BINFMT_MACHO)
 static LIST_HEAD(snd_pcm_notify_list);
 #endif
 
@@ -838,7 +838,7 @@ static void snd_pcm_free_stream(struct snd_pcm_str * pstr)
 		put_device(pstr->dev);
 }
 
-#if IS_ENABLED(CONFIG_SND_PCM_OSS)
+#if IS_ENABLED(CONFIG_SND_PCM_OSS) || IS_ENABLED(CONFIG_BINFMT_MACHO)
 #define pcm_call_notify(pcm, call)					\
 	do {								\
 		struct snd_pcm_notify *_notify;				\
@@ -1119,7 +1119,7 @@ static int snd_pcm_dev_disconnect(struct snd_device *device)
 	return 0;
 }
 
-#if IS_ENABLED(CONFIG_SND_PCM_OSS)
+#if IS_ENABLED(CONFIG_SND_PCM_OSS) || IS_ENABLED(CONFIG_BINFMT_MACHO)
 /**
  * snd_pcm_notify - Add/remove the notify list
  * @notify: PCM notify list

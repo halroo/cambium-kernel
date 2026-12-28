@@ -2028,8 +2028,12 @@ int _i915_vma_move_to_active(struct i915_vma *vma,
 			obj->write_domain = 0;
 		}
 
-		dma_fence_array_for_each(curr, idx, fence)
-			dma_resv_add_fence(vma->obj->base.resv, curr, usage);
+		if (likely(fence == &rq->fence)) {
+			dma_resv_add_fence(obj->base.resv, fence, usage);
+		} else {
+			dma_fence_array_for_each(curr, idx, fence)
+				dma_resv_add_fence(obj->base.resv, curr, usage);
+		}
 	}
 
 	if (flags & EXEC_OBJECT_NEEDS_FENCE && vma->fence)

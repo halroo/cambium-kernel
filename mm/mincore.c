@@ -24,8 +24,8 @@
 #include "swap.h"
 #include "internal.h"
 
-static int mincore_hugetlb(pte_t *pte, unsigned long hmask, unsigned long addr,
-			unsigned long end, struct mm_walk *walk)
+int mincore_hugetlb(pte_t *pte, unsigned long hmask, unsigned long addr,
+		    unsigned long end, struct mm_walk *walk)
 {
 #ifdef CONFIG_HUGETLB_PAGE
 	const unsigned long nr = (end - addr) >> PAGE_SHIFT;
@@ -45,7 +45,7 @@ static int mincore_hugetlb(pte_t *pte, unsigned long hmask, unsigned long addr,
 	return 0;
 }
 
-static unsigned char mincore_swap(swp_entry_t entry, bool shmem)
+unsigned char mincore_swap(swp_entry_t entry, bool shmem)
 {
 	struct swap_info_struct *si;
 	struct folio *folio = NULL;

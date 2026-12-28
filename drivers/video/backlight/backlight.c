@@ -241,23 +241,21 @@ static ssize_t max_brightness_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(max_brightness);
 
+int backlight_device_get_actual_brightness(struct backlight_device *bd)
+{
+	guard(mutex)(&bd->ops_lock);
+	if (!bd->ops)
+		return -ENODEV;
+	return bd->ops->get_brightness ? bd->ops->get_brightness(bd) : bd->props.brightness;
+}
+EXPORT_SYMBOL_GPL(backlight_device_get_actual_brightness);
+
 static ssize_t actual_brightness_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
-	int rc = -ENXIO;
-	struct backlight_device *bd = to_backlight_device(dev);
+	int value = backlight_device_get_actual_brightness(to_backlight_device(dev));
 
-	mutex_lock(&bd->ops_lock);
-	if (bd->ops && bd->ops->get_brightness) {
-		rc = bd->ops->get_brightness(bd);
-		if (rc >= 0)
-			rc = sysfs_emit(buf, "%d\n", rc);
-	} else {
-		rc = sysfs_emit(buf, "%d\n", bd->props.brightness);
-	}
-	mutex_unlock(&bd->ops_lock);
-
-	return rc;
+	return value < 0 ? value : sysfs_emit(buf, "%d\n", value);
 }
 static DEVICE_ATTR_RO(actual_brightness);
 
@@ -418,6 +416,42 @@ struct backlight_device *backlight_device_register(const char *name,
 	return new_bd;
 }
 EXPORT_SYMBOL(backlight_device_register);
+
+/**
+ * backlight_device_get_for_panel - find the provider for a registered internal panel
+ * @connector: display connector's device
+ * @sole_panel: caller has just one active internal panel
+ *
+ * Prefer a direct child of the connector. A platform provider can explicitly
+ * advertise control of the sole built-in panel. An ambiguous match is
+ * rejected. The caller must put_device(&bd->dev) after use.
+ */
+struct backlight_device *backlight_device_get_for_panel(struct device *connector, bool sole_panel)
+{
+	struct backlight_device *bd, *direct = NULL, *platform = NULL;
+	unsigned int n_direct = 0, n_platform = 0;
+
+	if (!connector)
+		return NULL;
+	guard(mutex)(&backlight_dev_list_mutex);
+	list_for_each_entry(bd, &backlight_dev_list, entry) {
+		if (bd->dev.parent == connector) {
+			direct = bd;
+			n_direct++;
+		} else if (sole_panel && bd->ops && (bd->ops->options & BL_CORE_SYSTEM_PANEL)) {
+			platform = bd;
+			n_platform++;
+		}
+	}
+	if (n_direct)
+		bd = n_direct == 1 ? direct : NULL;
+	else
+		bd = n_platform == 1 ? platform : NULL;
+	if (bd)
+		get_device(&bd->dev);
+	return bd;
+}
+EXPORT_SYMBOL_GPL(backlight_device_get_for_panel);
 
 /** backlight_device_get_by_type - find first backlight device of a type
  * @type: the type of backlight device

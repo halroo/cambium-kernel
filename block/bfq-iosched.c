@@ -5562,7 +5562,8 @@ static void bfq_check_ioprio_change(struct bfq_io_cq *bic, struct bio *bio)
 {
 	struct bfq_data *bfqd = bic_to_bfqd(bic);
 	struct bfq_queue *bfqq;
-	int ioprio = bic->icq.ioc->ioprio;
+	int ioprio = bio_flagged(bio, BIO_DARWIN_BACKGROUND) ?
+		bio->bi_ioprio : READ_ONCE(bic->icq.ioc->ioprio);
 
 	/*
 	 * This condition may trigger on a newly created bic, be sure to

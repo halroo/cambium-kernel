@@ -3,6 +3,7 @@
  */
 
 #include <linux/capability.h>
+#include <linux/darwin.h>
 #include <linux/audit.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -164,18 +165,20 @@ int cap_settime(const struct timespec64 *ts, const struct timezone *tz)
 int cap_ptrace_access_check(struct task_struct *child, unsigned int mode)
 {
 	int ret = 0;
-	const struct cred *cred, *child_cred;
+	const struct cred *cred, *child_cred, *process;
 	const kernel_cap_t *caller_caps;
 
 	rcu_read_lock();
 	cred = current_cred();
 	child_cred = __task_cred(child);
+	process = darwin_task_cred_rcu(child);
 	if (mode & PTRACE_MODE_FSCREDS)
 		caller_caps = &cred->cap_effective;
 	else
 		caller_caps = &cred->cap_permitted;
 	if (cred->user_ns == child_cred->user_ns &&
-	    cap_issubset(child_cred->cap_permitted, *caller_caps))
+	    cap_issubset(child_cred->cap_permitted, *caller_caps) &&
+	    (child_cred == process || cap_issubset(process->cap_permitted, *caller_caps)))
 		goto out;
 	if (ns_capable(child_cred->user_ns, CAP_SYS_PTRACE))
 		goto out;
@@ -201,13 +204,15 @@ out:
 int cap_ptrace_traceme(struct task_struct *parent)
 {
 	int ret = 0;
-	const struct cred *cred, *child_cred;
+	const struct cred *cred, *child_cred, *process;
 
 	rcu_read_lock();
 	cred = __task_cred(parent);
+	process = darwin_task_cred_rcu(parent);
 	child_cred = current_cred();
 	if (cred->user_ns == child_cred->user_ns &&
-	    cap_issubset(child_cred->cap_permitted, cred->cap_permitted))
+	    cap_issubset(child_cred->cap_permitted, cred->cap_permitted) &&
+	    (cred == process || cap_issubset(child_cred->cap_permitted, process->cap_permitted)))
 		goto out;
 	if (has_ns_capability(parent, child_cred->user_ns, CAP_SYS_PTRACE))
 		goto out;
@@ -949,7 +954,8 @@ int cap_bprm_creds_from_file(struct linux_binprm *bprm, const struct file *file)
 
 	if ((id_changed || __cap_gained(permitted, new, old)) &&
 	    ((bprm->unsafe & ~LSM_UNSAFE_PTRACE) ||
-	     !ptracer_capable(current, new->user_ns))) {
+	     !ptracer_capable(ptrace_exec_target(current),
+				     new->user_ns))) {
 		/* downgrade; they get no more than they had, and maybe less */
 		if (!ns_capable(new->user_ns, CAP_SETUID) ||
 		    (bprm->unsafe & LSM_UNSAFE_NO_NEW_PRIVS)) {
@@ -1127,7 +1133,7 @@ static inline void cap_emulate_setxuid(struct cred *new, const struct cred *old)
 	    (!uid_eq(new->uid, root_uid) &&
 	     !uid_eq(new->euid, root_uid) &&
 	     !uid_eq(new->suid, root_uid))) {
-		if (!issecure(SECURE_KEEP_CAPS)) {
+		if (!(old->securebits & SECBIT_KEEP_CAPS)) {
 			cap_clear(new->cap_permitted);
 			cap_clear(new->cap_effective);
 		}
@@ -1164,7 +1170,7 @@ int cap_task_fix_setuid(struct cred *new, const struct cred *old, int flags)
 	case LSM_SETID_RES:
 		/* juggle the capabilities to follow [RES]UID changes unless
 		 * otherwise suppressed */
-		if (!issecure(SECURE_NO_SETUID_FIXUP))
+		if (!(old->securebits & SECBIT_NO_SETUID_FIXUP))
 			cap_emulate_setxuid(new, old);
 		break;
 
@@ -1207,12 +1213,16 @@ int cap_task_fix_setuid(struct cred *new, const struct cred *old, int flags)
  */
 static int cap_safe_nice(struct task_struct *p)
 {
-	int is_subset, ret = 0;
+	kernel_cap_t permitted = current_cred()->cap_permitted;
+	const struct cred *cred, *process;
+	int ret = 0;
 
 	rcu_read_lock();
-	is_subset = cap_issubset(__task_cred(p)->cap_permitted,
-				 current_cred()->cap_permitted);
-	if (!is_subset && !ns_capable(__task_cred(p)->user_ns, CAP_SYS_NICE))
+	cred = __task_cred(p);
+	process = darwin_task_cred_rcu(p);
+	if ((!cap_issubset(cred->cap_permitted, permitted) ||
+	     (cred != process && !cap_issubset(process->cap_permitted, permitted))) &&
+	    !ns_capable(cred->user_ns, CAP_SYS_NICE))
 		ret = -EPERM;
 	rcu_read_unlock();
 

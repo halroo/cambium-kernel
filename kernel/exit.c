@@ -6,6 +6,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/darwin.h>
 #include <linux/slab.h>
 #include <linux/sched/autogroup.h>
 #include <linux/sched/mm.h>
@@ -690,6 +691,7 @@ static void reparent_leader(struct task_struct *father, struct task_struct *p,
 
 	/* We don't want people slaying init. */
 	p->exit_signal = SIGCHLD;
+	darwin_orphan_reparented(p);
 
 	/* If it has exited notify the new parent about this child's death. */
 	if (!p->ptrace &&
@@ -932,6 +934,7 @@ void __noreturn do_exit(long code)
 	acct_update_integrals(tsk);
 	group_dead = atomic_dec_and_test(&tsk->signal->live);
 	if (group_dead) {
+		macho_coalition_exit(tsk);
 		/*
 		 * If the last thread of global init has exited, panic
 		 * immediately to get a useable coredump.
@@ -1804,7 +1807,7 @@ int kernel_waitid_prepare(struct wait_opts *wo, int which, pid_t upid,
 	return 0;
 }
 
-static long kernel_waitid(int which, pid_t upid, struct waitid_info *infop,
+long kernel_waitid(int which, pid_t upid, struct waitid_info *infop,
 			  int options, struct rusage *ru)
 {
 	struct wait_opts wo;
@@ -1855,8 +1858,7 @@ Efault:
 	return -EFAULT;
 }
 
-long kernel_wait4(pid_t upid, int __user *stat_addr, int options,
-		  struct rusage *ru)
+long do_wait4(pid_t upid, int *status, int options, struct rusage *ru)
 {
 	struct wait_opts wo;
 	struct pid *pid = NULL;
@@ -1892,9 +1894,19 @@ long kernel_wait4(pid_t upid, int __user *stat_addr, int options,
 	wo.wo_rusage	= ru;
 	ret = do_wait(&wo);
 	put_pid(pid);
-	if (ret > 0 && stat_addr && put_user(wo.wo_stat, stat_addr))
-		ret = -EFAULT;
+	if (ret > 0)
+		*status = wo.wo_stat;
 
+	return ret;
+}
+
+long kernel_wait4(pid_t upid, int __user *stat_addr, int options, struct rusage *ru)
+{
+	int status;
+	long ret = do_wait4(upid, &status, options, ru);
+
+	if (ret > 0 && stat_addr && put_user(status, stat_addr))
+		return -EFAULT;
 	return ret;
 }
 

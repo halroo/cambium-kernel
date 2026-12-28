@@ -29,6 +29,7 @@
 #include <linux/file.h>
 #include <linux/ioctl.h>
 #include <linux/compat.h>
+#include <linux/darwin.h>
 #include "tty.h"
 
 #undef TTY_DEBUG_HANGUP
@@ -69,9 +70,15 @@ static void pty_close(struct tty_struct *tty, struct file *filp)
 		set_bit(TTY_OTHER_CLOSED, &tty->flags);
 #ifdef CONFIG_UNIX98_PTYS
 		if (tty->driver == ptm_driver) {
-			guard(mutex)(&devpts_mutex);
-			if (tty->link->driver_data)
-				devpts_pty_kill(tty->link->driver_data);
+			struct dentry *peer = tty->link->driver_data;
+
+			darwin_sandbox_pty_revoke(tty);
+			if (peer) {
+				if (!test_bit(TTY_DARWIN_PTY, &tty->flags)) {
+					guard(mutex)(&devpts_mutex);
+					devpts_pty_kill(peer);
+				}
+			}
 		}
 #endif
 		tty_vhangup(tty->link);
@@ -221,8 +228,15 @@ static int pty_open(struct tty_struct *tty, struct file *filp)
 	if (!tty || !tty->link)
 		return -ENODEV;
 
-	if (test_bit(TTY_OTHER_CLOSED, &tty->flags))
+	if (test_bit(TTY_OTHER_CLOSED, &tty->flags)) {
+		/* A retained Darwin slave can be opened without carrier. */
+		if (tty->driver->subtype == PTY_TYPE_SLAVE &&
+		    test_bit(TTY_DARWIN_PTY, &tty->link->flags) &&
+		    !test_bit(TTY_PTY_LOCK, &tty->link->flags) &&
+		    (filp->f_flags & O_NONBLOCK))
+			return 0;
 		goto out;
+	}
 	if (test_bit(TTY_PTY_LOCK, &tty->link->flags))
 		goto out;
 	if (tty->driver->subtype == PTY_TYPE_SLAVE && tty->link->count != 1)
@@ -231,6 +245,10 @@ static int pty_open(struct tty_struct *tty, struct file *filp)
 	clear_bit(TTY_IO_ERROR, &tty->flags);
 	clear_bit(TTY_OTHER_CLOSED, &tty->link->flags);
 	set_bit(TTY_THROTTLED, &tty->flags);
+#ifdef CONFIG_BINFMT_MACHO
+	if (tty->driver->subtype == PTY_TYPE_SLAVE)
+		set_bit(TTY_PTY_SLAVE_OPENED, &tty->link->flags);
+#endif
 	return 0;
 
 out:
@@ -693,6 +711,26 @@ static struct tty_struct *pts_unix98_lookup(struct tty_driver *driver,
 	return devpts_get_priv(file->f_path.dentry) ? : ERR_PTR(-EIO);
 }
 
+#ifdef CONFIG_BINFMT_MACHO
+int darwin_tty_revoke_pty(const struct path *path)
+{
+	struct tty_struct *tty;
+	int error;
+
+	scoped_guard(mutex, &devpts_mutex) {
+		tty = devpts_get_priv(path->dentry);
+		if (!tty || tty->driver != pts_driver ||
+		    !test_bit(TTY_DARWIN_PTY, &tty->link->flags))
+			return -EOPNOTSUPP;
+		tty_kref_get(tty);
+	}
+
+	error = darwin_tty_revoke_slave(tty);
+	tty_kref_put(tty);
+	return error;
+}
+#endif
+
 static int pty_unix98_install(struct tty_driver *driver, struct tty_struct *tty)
 {
 	return pty_common_install(driver, tty, false);
@@ -701,14 +739,16 @@ static int pty_unix98_install(struct tty_driver *driver, struct tty_struct *tty)
 /* this is called once with whichever end is closed last */
 static void pty_unix98_remove(struct tty_driver *driver, struct tty_struct *tty)
 {
-	struct pts_fs_info *fsi;
-
-	if (tty->driver->subtype == PTY_TYPE_MASTER)
-		fsi = tty->driver_data;
-	else
-		fsi = tty->link->driver_data;
+	struct tty_struct *master = tty->driver->subtype == PTY_TYPE_MASTER ?
+				    tty : tty->link;
+	struct pts_fs_info *fsi = master->driver_data;
 
 	if (fsi) {
+		if (test_bit(TTY_DARWIN_PTY, &master->flags)) {
+			guard(mutex)(&devpts_mutex);
+			if (master->link->driver_data)
+				devpts_pty_kill(master->link->driver_data);
+		}
 		devpts_kill_index(fsi, tty->index);
 		devpts_release(fsi);
 	}
@@ -809,6 +849,10 @@ static int ptmx_open(struct inode *inode, struct file *filp)
 	 * fsi will be killed/put by the tty_release()
 	 */
 	set_bit(TTY_PTY_LOCK, &tty->flags); /* LOCK THE SLAVE */
+#ifdef CONFIG_BINFMT_MACHO
+	if (darwin_bsd_dispatch())
+		set_bit(TTY_DARWIN_PTY, &tty->flags);
+#endif
 	tty->driver_data = fsi;
 
 	tty_add_file(tty, filp);

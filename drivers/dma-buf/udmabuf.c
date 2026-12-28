@@ -264,6 +264,8 @@ static const struct dma_buf_ops udmabuf_ops = {
 	.vunmap		   = vunmap_udmabuf,
 	.begin_cpu_access  = begin_cpu_udmabuf,
 	.end_cpu_access    = end_cpu_udmabuf,
+	/* Every list entry pins shmem or hugetlb memfd folios. */
+	.cpu_cached_sysmem = true,
 };
 
 #define SEALS_WANTED (F_SEAL_SHRINK)

@@ -12,6 +12,7 @@
 #include <linux/export.h>
 #include <linux/capability.h>
 #include <linux/mnt_namespace.h>
+#include <linux/darwin.h>
 #include <linux/user_namespace.h>
 #include <linux/namei.h>
 #include <linux/security.h>
@@ -82,7 +83,7 @@ static struct hlist_head *mountpoint_hashtable __ro_after_init;
 static struct kmem_cache *mnt_cache __ro_after_init;
 struct vfsmount *knullfs __ro_after_init;	/* private nullfs instance */
 static struct vfsmount *knullfs_file __ro_after_init;	/* its regular file */
-static DECLARE_RWSEM(namespace_sem);
+DECLARE_RWSEM(namespace_sem);
 static HLIST_HEAD(unmounted);	/* protected by namespace_sem */
 static LIST_HEAD(ex_mountpoints); /* protected by namespace_sem */
 static struct mnt_namespace *emptied_ns; /* protected by namespace_sem */
@@ -90,8 +91,6 @@ static struct mnt_namespace *emptied_ns; /* protected by namespace_sem */
 static inline void namespace_lock(void);
 static void namespace_unlock(void);
 DEFINE_LOCK_GUARD_0(namespace_excl, namespace_lock(), namespace_unlock())
-DEFINE_LOCK_GUARD_0(namespace_shared, down_read(&namespace_sem),
-				      up_read(&namespace_sem))
 
 DEFINE_FREE(mntput, struct vfsmount *, if (!IS_ERR(_T)) mntput(_T))
 
@@ -1918,7 +1917,8 @@ static int do_umount_root(struct super_block *sb)
 	return ret;
 }
 
-static int do_umount(struct mount *mnt, int flags)
+static int do_umount(struct mount *mnt, int flags, const struct path *covered,
+		     bool *covered_changed)
 {
 	struct super_block *sb = mnt->mnt.mnt_sb;
 	int retval;
@@ -1996,6 +1996,13 @@ static int do_umount(struct mount *mnt, int flags)
 
 	if (mnt->mnt.mnt_flags & MNT_LOCKED)
 		goto out;
+
+	if (covered && (mnt->mnt_parent != real_mount(covered->mnt) ||
+			mnt->mnt_mountpoint != covered->dentry)) {
+		*covered_changed = true;
+		retval = -EAGAIN;
+		goto out;
+	}
 
 	if (!mnt_has_parent(mnt)) /* not the absolute root */
 		goto out;
@@ -2095,12 +2102,35 @@ static int can_umount(const struct path *path, int flags)
 // caller is responsible for flags being sane
 int path_umount(const struct path *path, int flags)
 {
+	struct path covered __free(path_put) = {};
 	struct mount *mnt = real_mount(path->mnt);
+	bool covered_changed;
 	int ret;
 
 	ret = can_umount(path, flags);
-	if (!ret)
-		ret = do_umount(mnt, flags);
+	if (!ret) {
+		do {
+			covered_changed = false;
+			path_put(&covered);
+			covered = (struct path){};
+			scoped_guard(namespace_shared) {
+				if (mnt_has_parent(mnt)) {
+					covered.mnt = mntget(&mnt->mnt_parent->mnt);
+					covered.dentry = dget(mnt->mnt_mountpoint);
+				}
+			}
+			ret = security_path_umount(covered.mnt ? &covered : NULL,
+						   flags);
+			if (ret)
+				break;
+			ret = do_umount(mnt, flags, covered.mnt ? &covered : NULL,
+					&covered_changed);
+		} while (covered_changed);
+		if (!ret) {
+			macho_apfs_notify_umount(mnt->mnt.mnt_sb);
+			macho_fs_event_signal(MACHO_VQ_UNMOUNT);
+		}
+	}
 
 	/* we mustn't call path_put() as that would clear mnt_expiry_mark */
 	dput(path->dentry);
@@ -4326,6 +4356,56 @@ int path_mount(const char *dev_name, const struct path *path,
 			    data_page);
 }
 
+int path_mount_kern_clone(struct vfsmount *kern_mnt, const char *dev_name,
+			  const struct path *path, unsigned long flags)
+{
+	unsigned int mnt_flags = 0;
+	struct mount *new_mnt;
+	int ret;
+
+	if (!kern_mnt)
+		return -EINVAL;
+	if (flags & MS_NOUSER)
+		return -EINVAL;
+
+	ret = security_sb_mount(dev_name, path, "apfs", flags, NULL);
+	if (ret)
+		return ret;
+	if (!may_mount())
+		return -EPERM;
+
+	if (!(flags & MS_NOATIME))
+		mnt_flags |= MNT_RELATIME;
+	if (flags & MS_NOSUID)
+		mnt_flags |= MNT_NOSUID;
+	if (flags & MS_NODEV)
+		mnt_flags |= MNT_NODEV;
+	if (flags & MS_NOEXEC)
+		mnt_flags |= MNT_NOEXEC;
+	if (flags & MS_NOATIME)
+		mnt_flags |= MNT_NOATIME;
+	if (flags & MS_NODIRATIME)
+		mnt_flags |= MNT_NODIRATIME;
+	if (flags & MS_STRICTATIME)
+		mnt_flags &= ~(MNT_RELATIME | MNT_NOATIME);
+	if (flags & MS_RDONLY)
+		mnt_flags |= MNT_READONLY;
+	if (flags & MS_NOSYMFOLLOW)
+		mnt_flags |= MNT_NOSYMFOLLOW;
+
+	new_mnt = clone_mnt(real_mount(kern_mnt), kern_mnt->mnt_root, CL_PRIVATE);
+	if (IS_ERR(new_mnt))
+		return PTR_ERR(new_mnt);
+
+	{
+		LOCK_MOUNT(mp, path);
+		ret = do_add_mount(new_mnt, &mp, mnt_flags);
+	}
+	if (ret)
+		mntput(&new_mnt->mnt);
+	return ret;
+}
+
 int do_mount(const char *dev_name, const char __user *dir_name,
 		const char *type_page, unsigned long flags, void *data_page)
 {
@@ -4350,6 +4430,11 @@ static void dec_mnt_namespaces(struct ucounts *ucounts)
 
 static void free_mnt_ns(struct mnt_namespace *ns)
 {
+	darwin_sem_purge_namespace(ns->ns.ns_id);
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_TMPFS)
+	/* Named objects survive while this namespace or an open file uses them. */
+	mntput(ns->darwin_shm_mnt);
+#endif
 	if (!is_anon_ns(ns))
 		ns_common_free(ns);
 	dec_mnt_namespaces(ns->ucounts);
@@ -4401,6 +4486,7 @@ struct mnt_namespace *copy_mnt_ns(u64 flags, struct mnt_namespace *ns,
 	struct mnt_namespace *new_ns;
 	struct path old_root __free(path_put) = {};
 	struct path old_pwd __free(path_put) = {};
+	struct path old_policy __free(path_put) = {};
 	struct mount *p, *q;
 	struct mount *old;
 	struct mount *new;
@@ -4456,6 +4542,7 @@ struct mnt_namespace *copy_mnt_ns(u64 flags, struct mnt_namespace *ns,
 
 			new_fs->pwd.mnt = mntget(&new->mnt);
 			new_fs->pwd.dentry = dget(new->mnt.mnt_root);
+			darwin_fs_free(new_fs);
 		}
 		mnt_add_to_ns(new_ns, new);
 		new_ns->nr_mounts++;
@@ -4476,6 +4563,8 @@ struct mnt_namespace *copy_mnt_ns(u64 flags, struct mnt_namespace *ns,
 					old_root.mnt = new_fs->root.mnt;
 					new_fs->root.mnt = mntget(&q->mnt);
 				}
+				darwin_fs_replace_mnt(new_fs, &p->mnt, &q->mnt,
+						      &old_policy.mnt);
 				if (&p->mnt == new_fs->pwd.mnt) {
 					old_pwd.mnt = new_fs->pwd.mnt;
 					new_fs->pwd.mnt = mntget(&q->mnt);

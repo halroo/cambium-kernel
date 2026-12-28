@@ -199,6 +199,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/stat.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
@@ -1123,12 +1124,54 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 			drm_syncobj_fence_add_wait(syncobjs[i], &entries[i]);
 	}
 
-	if (deadline) {
+	if (deadline || (timeout > 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE))) {
+		ktime_t effective_deadline = deadline ? *deadline : ktime_get();
+
 		for (i = 0; i < count; ++i) {
 			fence = entries[i].fence;
 			if (!fence)
 				continue;
-			dma_fence_set_deadline(fence, *deadline);
+			dma_fence_set_deadline(fence, effective_deadline);
+		}
+	}
+
+	if (timeout > 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE) &&
+	    num_online_cpus() > 1 && single_task_running()) {
+		bool has_live_fence = false;
+
+		for (i = 0; i < count; ++i) {
+			if (entries[i].fence) {
+				has_live_fence = true;
+				break;
+			}
+		}
+		if (has_live_fence) {
+			u64 spin_end = ktime_get_ns() + 15000ULL;
+
+			do {
+				for (unsigned int s = 0; s < 16; ++s) {
+					cpu_relax();
+					signaled_count = 0;
+					for (i = 0; i < count; ++i) {
+						fence = entries[i].fence;
+						if (!fence)
+							continue;
+						if (dma_fence_is_signaled(fence)) {
+							if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) {
+								signaled_count++;
+							} else {
+								if (idx)
+									*idx = i;
+								goto cleanup_entries;
+							}
+						}
+					}
+					if (signaled_count == count)
+						goto cleanup_entries;
+				}
+				if (!single_task_running() || need_resched() || signal_pending(current))
+					break;
+			} while (ktime_get_ns() < spin_end);
 		}
 	}
 

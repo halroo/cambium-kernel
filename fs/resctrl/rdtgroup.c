@@ -22,6 +22,7 @@
 #include <linux/resctrl.h>
 #include <linux/seq_buf.h>
 #include <linux/seq_file.h>
+#include <linux/darwin.h>
 #include <linux/sched/task.h>
 #include <linux/slab.h>
 #include <linux/user_namespace.h>
@@ -724,7 +725,7 @@ int rdtgroup_tasks_assigned(struct rdtgroup *r)
 static int rdtgroup_task_write_permission(struct task_struct *task,
 					  struct kernfs_open_file *of)
 {
-	const struct cred *tcred = get_task_cred(task);
+	const struct cred *tcred = darwin_get_task_cred(task);
 	const struct cred *cred = current_cred();
 	int ret = 0;
 

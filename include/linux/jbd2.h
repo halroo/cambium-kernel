@@ -1070,6 +1070,23 @@ struct journal_s
 	tid_t			j_commit_request;
 
 	/**
+	 * @j_flushed_sequence:
+	 *
+	 * Sequence number of the most recent committed transaction whose data
+	 * and journal writes have been flushed from volatile device cache
+	 * [j_state_lock, READ_ONCE for quick checks]
+	 */
+	tid_t			j_flushed_sequence;
+
+	/**
+	 * @j_full_flush_tid:
+	 *
+	 * Highest transaction ID requiring a physical device cache flush upon
+	 * commit [j_state_lock]
+	 */
+	tid_t			j_full_flush_tid;
+
+	/**
 	 * @j_uuid:
 	 *
 	 * Journal uuid: identifies the object (filesystem, LVM volume etc)
@@ -1578,6 +1595,7 @@ extern void	   jbd2_journal_ack_err    (journal_t *);
 extern int	   jbd2_journal_clear_err  (journal_t *);
 extern int	   jbd2_journal_bmap(journal_t *, unsigned long, unsigned long long *);
 extern int	   jbd2_journal_force_commit(journal_t *);
+extern int	   jbd2_journal_force_commit_ordered(journal_t *);
 extern int	   jbd2_journal_force_commit_nested(journal_t *);
 extern int	   jbd2_journal_inode_ranged_write(handle_t *handle,
 			struct jbd2_inode *inode, loff_t start_byte,
@@ -1671,6 +1689,8 @@ int jbd2_journal_start_commit(journal_t *journal, tid_t *tid);
 int jbd2_log_wait_commit(journal_t *journal, tid_t tid);
 int jbd2_transaction_committed(journal_t *journal, tid_t tid);
 int jbd2_complete_transaction(journal_t *journal, tid_t tid);
+int jbd2_complete_transaction_ordered(journal_t *journal, tid_t tid);
+void jbd2_journal_mark_flushed(journal_t *journal, tid_t tid);
 int jbd2_log_do_checkpoint(journal_t *journal);
 int jbd2_trans_will_send_data_barrier(journal_t *journal, tid_t tid);
 

@@ -297,8 +297,8 @@ static int statx_lookup_flags(int flags)
 	return lookup_flags;
 }
 
-static int vfs_statx_path(const struct path *path, int flags, struct kstat *stat,
-			  u32 request_mask)
+int vfs_statx_path(const struct path *path, int flags, struct kstat *stat,
+		   u32 request_mask)
 {
 	int error = vfs_getattr(path, stat, request_mask, flags);
 	if (error)
@@ -357,7 +357,9 @@ retry:
 	error = filename_lookup(dfd, filename, lookup_flags, &path, NULL);
 	if (error)
 		return error;
-	error = vfs_statx_path(&path, flags, stat, request_mask);
+	error = security_path_getattr(&path);
+	if (!error)
+		error = vfs_statx_path(&path, flags, stat, request_mask);
 	path_put(&path);
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
@@ -581,7 +583,9 @@ retry:
 	 */
 	if (d_is_symlink(path.dentry) ||
 	    d_backing_inode(path.dentry)->i_op->readlink) {
-		error = security_inode_readlink(path.dentry);
+		error = security_path_readlink(&path);
+		if (!error)
+			error = security_inode_readlink(path.dentry);
 		if (!error) {
 			touch_atime(&path);
 			error = vfs_readlink(path.dentry, buf, bufsiz);

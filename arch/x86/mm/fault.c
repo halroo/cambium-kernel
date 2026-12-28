@@ -17,6 +17,7 @@
 #include <linux/context_tracking.h>	/* exception_enter(), ...	*/
 #include <linux/uaccess.h>		/* faulthandler_disabled()	*/
 #include <linux/efi.h>			/* efi_crash_gracefully_on_page_fault()*/
+#include <linux/darwin.h>
 #include <linux/mm_types.h>
 #include <linux/mm.h>			/* find_and_lock_vma() */
 #include <linux/vmalloc.h>
@@ -1493,6 +1494,7 @@ DEFINE_IDTENTRY_RAW_ERRORCODE(exc_page_fault)
 {
 	irqentry_state_t state;
 	unsigned long address;
+	bool restartable = false;
 
 	address = cpu_feature_enabled(X86_FEATURE_FRED) ? fred_event_data(regs) : read_cr2();
 
@@ -1533,7 +1535,11 @@ DEFINE_IDTENTRY_RAW_ERRORCODE(exc_page_fault)
 	state = irqentry_enter(regs);
 
 	instrumentation_begin();
+	if (user_mode(regs))
+		restartable = darwin_restartable_fault_begin(regs);
 	handle_page_fault(regs, error_code, address);
+	if (unlikely(restartable))
+		darwin_restartable_fault_end();
 	instrumentation_end();
 
 	irqentry_exit(regs, state);

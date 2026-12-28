@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/fs.h>
 #include <linux/log2.h>
+#include <linux/darwin.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/errno.h>
@@ -848,6 +849,7 @@ static int load_elf_binary(struct linux_binprm *bprm)
 	struct arch_elf_state arch_state = INIT_ARCH_ELF_STATE;
 	struct mm_struct *mm;
 	struct pt_regs *regs;
+	u16 darwin_saved = 0;
 
 	retval = -ENOEXEC;
 	/* First of all, some simple consistency checks */
@@ -1006,10 +1008,16 @@ out_free_interp:
 	if (retval)
 		goto out_free_dentry;
 
-	/* Flush all traces of the currently running executable */
-	retval = begin_new_exec(bprm);
+	retval = darwin_bprm_elf_check(bprm, !!interpreter, &darwin_saved);
 	if (retval)
 		goto out_free_dentry;
+
+	/* Flush all traces of the currently running executable */
+	retval = begin_new_exec(bprm);
+	if (retval) {
+		darwin_bprm_elf_restore(bprm, darwin_saved);
+		goto out_free_dentry;
+	}
 
 	/* Do this immediately, since STACK_TOP as used in setup_arg_pages
 	   may depend on the personality.  */

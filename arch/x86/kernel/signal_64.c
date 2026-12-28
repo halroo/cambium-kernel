@@ -8,6 +8,7 @@
 
 #include <linux/kernel.h>
 #include <linux/errno.h>
+#include <linux/darwin.h>
 #include <linux/unistd.h>
 #include <linux/uaccess.h>
 #include <linux/syscalls.h>
@@ -271,6 +272,8 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	if (restore_signal_shadow_stack())
 		goto badframe;
 
+	/* Restartable ranges are checked against the restored user PC. */
+	darwin_restartable_fixup(regs);
 	return regs->ax;
 
 badframe:

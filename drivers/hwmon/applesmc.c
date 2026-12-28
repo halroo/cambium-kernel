@@ -30,7 +30,6 @@
 #include <linux/io.h>
 #include <linux/leds.h>
 #include <linux/hwmon.h>
-#include <linux/workqueue.h>
 #include <linux/err.h>
 #include <linux/bits.h>
 #include <asm/barrier.h>
@@ -143,7 +142,10 @@ static const int debug;
 static struct platform_device *pdev;
 static s16 rest_x;
 static s16 rest_y;
+/* LKSB can be write-only. Keep the last accepted setting for resume. */
+static DEFINE_MUTEX(backlight_lock);
 static u8 backlight_state[2];
+static bool backlight_state_valid;
 
 static struct input_dev *applesmc_idev;
 static struct device *hwmon_dev;
@@ -154,7 +156,6 @@ static struct device *hwmon_dev;
  */
 static unsigned int key_at_index;
 
-static struct workqueue_struct *applesmc_led_wq;
 
 /*
  * Wait for specific status bits with a mask on the SMC.
@@ -699,8 +700,9 @@ static int applesmc_probe(struct platform_device *dev)
 /* Synchronize device with memorized backlight state */
 static int applesmc_pm_resume(struct device *dev)
 {
-	if (smcreg.has_key_backlight)
-		applesmc_write_key(BACKLIGHT_KEY, backlight_state, 2);
+	guard(mutex)(&backlight_lock);
+	if (smcreg.has_key_backlight && backlight_state_valid)
+		return applesmc_write_key(BACKLIGHT_KEY, backlight_state, sizeof(backlight_state));
 	return 0;
 }
 
@@ -855,22 +857,39 @@ static ssize_t applesmc_calibrate_store(struct device *dev,
 	return count;
 }
 
-static void applesmc_backlight_set(struct work_struct *work)
+static int applesmc_brightness_set(struct led_classdev *led, enum led_brightness value)
 {
-	applesmc_write_key(BACKLIGHT_KEY, backlight_state, 2);
-}
-static DECLARE_WORK(backlight_work, &applesmc_backlight_set);
-
-static void applesmc_brightness_set(struct led_classdev *led_cdev,
-						enum led_brightness value)
-{
+	u8 data[2] = { value };
 	int ret;
 
-	backlight_state[0] = value;
-	ret = queue_work(applesmc_led_wq, &backlight_work);
+	guard(mutex)(&backlight_lock);
+	data[1] = backlight_state[1];
+	ret = applesmc_write_key(BACKLIGHT_KEY, data, sizeof(data));
+	if (!ret) {
+		memcpy(backlight_state, data, sizeof(data));
+		backlight_state_valid = true;
+	}
+	return ret;
+}
 
-	if (debug && (!ret))
-		dev_dbg(led_cdev->dev, "work was already on the queue.\n");
+static enum led_brightness applesmc_brightness_get(struct led_classdev *led)
+{
+	const struct applesmc_entry *entry;
+	u8 data[2];
+	int ret;
+
+	guard(mutex)(&backlight_lock);
+	entry = applesmc_get_entry_by_key(BACKLIGHT_KEY);
+	if (IS_ERR(entry))
+		return PTR_ERR(entry);
+	if (entry->flags & BIT(7)) {
+		ret = applesmc_read_entry(entry, data, sizeof(data));
+		if (ret)
+			return ret;
+		memcpy(backlight_state, data, sizeof(data));
+		backlight_state_valid = true;
+	}
+	return backlight_state_valid ? (int)backlight_state[0] : -ENODATA;
 }
 
 static ssize_t applesmc_key_count_show(struct device *dev,
@@ -963,7 +982,8 @@ static ssize_t applesmc_key_at_index_store(struct device *dev,
 static struct led_classdev applesmc_backlight = {
 	.name			= "smc::kbd_backlight",
 	.default_trigger	= "nand-disk",
-	.brightness_set		= applesmc_brightness_set,
+	.brightness_set_blocking = applesmc_brightness_set,
+	.brightness_get		= applesmc_brightness_get,
 };
 
 static struct applesmc_node_group info_group[] = {
@@ -1128,25 +1148,15 @@ static void applesmc_release_light_sensor(void)
 
 static int applesmc_create_key_backlight(void)
 {
-	int ret;
-
 	if (!smcreg.has_key_backlight)
 		return 0;
-	applesmc_led_wq = create_singlethread_workqueue("applesmc-led");
-	if (!applesmc_led_wq)
-		return -ENOMEM;
-	ret = led_classdev_register(&pdev->dev, &applesmc_backlight);
-	if (ret)
-		destroy_workqueue(applesmc_led_wq);
-	return ret;
+	return led_classdev_register(&pdev->dev, &applesmc_backlight);
 }
 
 static void applesmc_release_key_backlight(void)
 {
-	if (!smcreg.has_key_backlight)
-		return;
-	led_classdev_unregister(&applesmc_backlight);
-	destroy_workqueue(applesmc_led_wq);
+	if (smcreg.has_key_backlight)
+		led_classdev_unregister(&applesmc_backlight);
 }
 
 static int applesmc_dmi_match(const struct dmi_system_id *id)

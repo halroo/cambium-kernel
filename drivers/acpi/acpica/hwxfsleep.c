@@ -205,6 +205,14 @@ acpi_status acpi_enter_sleep_state_prep(u8 sleep_state)
 
 	ACPI_FUNCTION_TRACE(acpi_enter_sleep_state_prep);
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) &&
+	    sleep_state >= ACPI_STATE_S3) {
+		ACPI_WARNING((AE_INFO,
+			      "baremetal-guard: blocked ACPI _PTS/sleep prep for S%u",
+			      sleep_state));
+		return_ACPI_STATUS(AE_SUPPORT);
+	}
+
 	status = acpi_get_sleep_type_data(sleep_state,
 					  &acpi_gbl_sleep_type_a,
 					  &acpi_gbl_sleep_type_b);
@@ -285,6 +293,14 @@ acpi_status acpi_enter_sleep_state(u8 sleep_state)
 	acpi_status status;
 
 	ACPI_FUNCTION_TRACE(acpi_enter_sleep_state);
+
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) &&
+	    sleep_state >= ACPI_STATE_S3) {
+		ACPI_WARNING((AE_INFO,
+			      "baremetal-guard: blocked ACPI enter_sleep_state S%u",
+			      sleep_state));
+		return_ACPI_STATUS(AE_SUPPORT);
+	}
 
 	if ((acpi_gbl_sleep_type_a > ACPI_SLEEP_TYPE_MAX) ||
 	    (acpi_gbl_sleep_type_b > ACPI_SLEEP_TYPE_MAX)) {

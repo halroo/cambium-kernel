@@ -21,6 +21,7 @@
 #include <linux/unistd.h>
 #include <linux/stddef.h>
 #include <linux/personality.h>
+#include <linux/darwin.h>
 #include <linux/uaccess.h>
 #include <linux/user-return-notifier.h>
 #include <linux/uprobes.h>
@@ -235,9 +236,6 @@ unsigned long get_sigframe_size(void)
 static int
 setup_rt_frame(struct ksignal *ksig, struct pt_regs *regs)
 {
-	/* Perform fixup for the pre-signal frame. */
-	rseq_signal_deliver(ksig, regs);
-
 	/* Set up the stack frame */
 	if (is_ia32_frame(ksig)) {
 		if (ksig->ka.sa.sa_flags & SA_SIGINFO)
@@ -266,12 +264,14 @@ handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 		switch (syscall_get_error(current, regs)) {
 		case -ERESTART_RESTARTBLOCK:
 		case -ERESTARTNOHAND:
-			regs->ax = -EINTR;
+			if (!darwin_x86_signal_eintr(regs))
+				regs->ax = -EINTR;
 			break;
 
 		case -ERESTARTSYS:
 			if (!(ksig->ka.sa.sa_flags & SA_RESTART)) {
-				regs->ax = -EINTR;
+				if (!darwin_x86_signal_eintr(regs))
+					regs->ax = -EINTR;
 				break;
 			}
 			fallthrough;
@@ -291,7 +291,11 @@ handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 	if (stepping)
 		user_disable_single_step(current);
 
-	failed = (setup_rt_frame(ksig, regs) < 0);
+	/* Fix up the interrupted context before saving it to either frame. */
+	rseq_signal_deliver(ksig, regs);
+
+	if (!darwin_x86_handle_signal_frame(ksig, regs, &failed))
+		failed = setup_rt_frame(ksig, regs) < 0;
 	if (!failed) {
 		/*
 		 * Clear the direction flag as per the ABI for function entry.

@@ -55,6 +55,8 @@ struct upid {
 	struct pid_namespace *ns;
 };
 
+struct darwin_session;
+
 struct pid {
 	refcount_t count;
 	unsigned int level;
@@ -65,6 +67,9 @@ struct pid {
 		struct dentry *stashed;
 		struct pidfs_attr *attr;
 	};
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_session *darwin_session;
+#endif
 	/* lists of tasks that use this pid */
 	struct hlist_head tasks[PIDTYPE_MAX];
 	struct hlist_head inodes;

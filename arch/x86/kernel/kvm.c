@@ -689,10 +689,21 @@ static void kvm_flush_tlb_multi(const struct cpumask *cpumask,
 	u8 state;
 	int cpu;
 	struct kvm_steal_time *src;
+
+	/*
+	 * The SMP call code can reschedule while waiting for remote TLB
+	 * flushes. Don't pin the caller across that wait for a temporary
+	 * mask when cpumasks fit on the stack.
+	 */
+#ifdef CONFIG_CPUMASK_OFFSTACK
 	struct cpumask *flushmask;
 
 	guard(preempt)();
 	flushmask = this_cpu_cpumask_var_ptr(__pv_cpu_mask);
+#else
+	cpumask_var_t flushmask;
+#endif
+
 	cpumask_copy(flushmask, cpumask);
 	/*
 	 * We have to call flush only on online vCPUs. And

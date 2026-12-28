@@ -565,7 +565,7 @@ int snd_pcm_new_internal(struct snd_card *card, const char *id, int device,
 		struct snd_pcm **rpcm);
 int snd_pcm_new_stream(struct snd_pcm *pcm, int stream, int substream_count);
 
-#if IS_ENABLED(CONFIG_SND_PCM_OSS)
+#if IS_ENABLED(CONFIG_SND_PCM_OSS) || IS_ENABLED(CONFIG_BINFMT_MACHO)
 struct snd_pcm_notify {
 	int (*n_register) (struct snd_pcm * pcm);
 	int (*n_disconnect) (struct snd_pcm * pcm);

@@ -557,6 +557,7 @@ void security_shm_free(struct kern_ipc_perm *shp);
 int security_shm_associate(struct kern_ipc_perm *shp, int shmflg);
 int security_shm_shmctl(struct kern_ipc_perm *shp, int cmd);
 int security_shm_shmat(struct kern_ipc_perm *shp, char __user *shmaddr, int shmflg);
+int security_shm_shmdt(struct kern_ipc_perm *shp);
 int security_sem_alloc(struct kern_ipc_perm *sma);
 void security_sem_free(struct kern_ipc_perm *sma);
 int security_sem_associate(struct kern_ipc_perm *sma, int semflg);
@@ -1509,6 +1510,11 @@ static inline int security_shm_shmat(struct kern_ipc_perm *shp,
 	return 0;
 }
 
+static inline int security_shm_shmdt(struct kern_ipc_perm *shp)
+{
+	return 0;
+}
+
 static inline int security_sem_alloc(struct kern_ipc_perm *sma)
 {
 	return 0;
@@ -1665,6 +1671,7 @@ static inline int security_watch_key(struct key *key)
 int security_netlink_send(struct sock *sk, struct sk_buff *skb);
 int security_unix_stream_connect(struct sock *sock, struct sock *other, struct sock *newsk);
 int security_unix_may_send(struct socket *sock,  struct socket *other);
+int security_socket_pre_create(int family, int type, int protocol);
 int security_socket_create(int family, int type, int protocol, int kern);
 int security_socket_post_create(struct socket *sock, int family,
 				int type, int protocol, int kern);
@@ -1732,6 +1739,11 @@ static inline int security_unix_stream_connect(struct sock *sock,
 
 static inline int security_unix_may_send(struct socket *sock,
 					 struct socket *other)
+{
+	return 0;
+}
+
+static inline int security_socket_pre_create(int family, int type, int protocol)
 {
 	return 0;
 }
@@ -2097,6 +2109,20 @@ int security_path_rename(const struct path *old_dir, struct dentry *old_dentry,
 int security_path_chmod(const struct path *path, umode_t mode);
 int security_path_chown(const struct path *path, kuid_t uid, kgid_t gid);
 int security_path_chroot(const struct path *path);
+int security_path_open_perm(const struct path *path, int acc_mode, int flag);
+int security_path_getattr(const struct path *path);
+int security_path_access(const struct path *path, int mode);
+int security_path_readlink(const struct path *path);
+int security_path_follow_link(const struct path *link, bool rcu);
+int security_path_getxattr(const struct path *path, const char *name);
+int security_path_listxattr(const struct path *path);
+int security_path_setxattr(const struct path *path, const char *name,
+			   const void *value, size_t size, int flags);
+int security_path_removexattr(const struct path *path, const char *name);
+int security_path_utimes(const struct path *path);
+int security_path_statfs(const struct path *path);
+int security_path_automount(const struct path *path);
+int security_path_umount(const struct path *covered, int flags);
 #else	/* CONFIG_SECURITY_PATH */
 static inline int security_path_unlink(const struct path *dir, struct dentry *dentry)
 {
@@ -2162,6 +2188,76 @@ static inline int security_path_chown(const struct path *path, kuid_t uid, kgid_
 }
 
 static inline int security_path_chroot(const struct path *path)
+{
+	return 0;
+}
+
+static inline int security_path_open_perm(const struct path *path, int acc_mode,
+					  int flag)
+{
+	return 0;
+}
+
+static inline int security_path_getattr(const struct path *path)
+{
+	return 0;
+}
+
+static inline int security_path_access(const struct path *path, int mode)
+{
+	return 0;
+}
+
+static inline int security_path_readlink(const struct path *path)
+{
+	return 0;
+}
+
+static inline int security_path_follow_link(const struct path *link, bool rcu)
+{
+	return 0;
+}
+
+static inline int security_path_getxattr(const struct path *path,
+					 const char *name)
+{
+	return 0;
+}
+
+static inline int security_path_listxattr(const struct path *path)
+{
+	return 0;
+}
+
+static inline int security_path_setxattr(const struct path *path,
+					 const char *name, const void *value,
+					 size_t size, int flags)
+{
+	return 0;
+}
+
+static inline int security_path_removexattr(const struct path *path,
+					    const char *name)
+{
+	return 0;
+}
+
+static inline int security_path_utimes(const struct path *path)
+{
+	return 0;
+}
+
+static inline int security_path_statfs(const struct path *path)
+{
+	return 0;
+}
+
+static inline int security_path_automount(const struct path *path)
+{
+	return 0;
+}
+
+static inline int security_path_umount(const struct path *covered, int flags)
 {
 	return 0;
 }

@@ -32,5 +32,7 @@
 #define EIOCBQUEUED	529	/* iocb queued, will get completion event */
 #define ERECALLCONFLICT	530	/* conflict with recalled state */
 #define ENOGRACE	531	/* NFS file lock reclaim refused */
+#define EMACHONOTCAPABLE	532	/* Darwin pathname lookup restriction */
+#define EMACHOBADARCH		533	/* Darwin incompatible Mach-O CPU architecture */
 
 #endif

@@ -350,18 +350,21 @@ static void virtio_gpu_cleanup_submit(struct virtio_gpu_submit *submit)
 		fput(submit->sync_file->file);
 }
 
-static void virtio_gpu_submit(struct virtio_gpu_submit *submit)
+static int virtio_gpu_submit(struct virtio_gpu_submit *submit)
 {
-	virtio_gpu_cmd_submit(submit->vgdev, submit->buf, submit->exbuf->size,
+	int ret;
+
+	ret = virtio_gpu_cmd_submit(submit->vgdev, submit->buf, submit->exbuf->size,
 			      submit->vfpriv->ctx_id, submit->buflist,
 			      submit->out_fence);
+	submit->buf = NULL;
+	submit->buflist = NULL;
 	virtio_gpu_notify(submit->vgdev);
+	return ret;
 }
 
 static void virtio_gpu_complete_submit(struct virtio_gpu_submit *submit)
 {
-	submit->buf = NULL;
-	submit->buflist = NULL;
 	submit->sync_file = NULL;
 	submit->out_fence_fd = -1;
 }
@@ -503,7 +506,9 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 		ring_idx = exbuf->ring_idx;
 	}
 
-	virtio_gpu_create_context(dev, file);
+	ret = virtio_gpu_create_context(dev, file);
+	if (ret)
+		return ret;
 
 	ret = virtio_gpu_init_submit(&submit, exbuf, dev, file,
 				     fence_ctx, ring_idx);
@@ -531,7 +536,9 @@ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 	if (ret)
 		goto cleanup;
 
-	virtio_gpu_submit(&submit);
+	ret = virtio_gpu_submit(&submit);
+	if (ret)
+		goto cleanup;
 
 	/*
 	 * Set up user-out data after submitting the job to optimize

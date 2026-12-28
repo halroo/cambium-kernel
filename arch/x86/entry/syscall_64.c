@@ -7,6 +7,7 @@
 #include <linux/syscalls.h>
 #include <linux/entry-common.h>
 #include <linux/nospec.h>
+#include <linux/darwin.h>
 #include <asm/syscall.h>
 
 #define __SYSCALL(nr, sym) extern long __x64_##sym(const struct pt_regs *);
@@ -64,6 +65,13 @@ static __always_inline bool do_syscall_x64(struct pt_regs *regs, unsigned long n
 	return false;
 }
 
+#ifdef CONFIG_BINFMT_MACHO
+bool x86_do_native_syscall_64(struct pt_regs *regs, unsigned long nr)
+{
+	return do_syscall_x64(regs, nr);
+}
+#endif
+
 static __always_inline bool do_syscall_x32(struct pt_regs *regs, unsigned long nr)
 {
 	if (!IS_ENABLED(CONFIG_X86_X32_ABI))
@@ -83,28 +91,40 @@ static __always_inline bool do_syscall_x32(struct pt_regs *regs, unsigned long n
 /* Returns true to return using SYSRET, or false to use IRET */
 __visible noinstr bool do_syscall_64(struct pt_regs *regs, long nr)
 {
-	if (likely(syscall_enter_from_user_mode_randomize_stack(regs, &nr))) {
-		instrumentation_begin();
+	bool unixlib = false;
 
-		if (unlikely(!do_syscall_x64(regs, nr))) {
-			/*
-			 * The special treatment of syscall number -1 is a
-			 * historical bogosity as the original code used -1 to
-			 * indicate syscall abort, which is not distinguishable
-			 * from a syscall which is invoked with syscall number
-			 * -1. The historic behavior is to keep the return value
-			 * in regs->ax unmodified in that case, which means it's
-			 * either the preset value -ENOSYS or a value which was
-			 * written by a tracer. If the syscall number is invalid
-			 * but not -1 then overwrite any tracer modification.
-			 */
-			if (!do_syscall_x32(regs, nr) && nr != -1L)
-				regs->ax = -ENOSYS;
-		}
+	enter_from_user_mode_randomize_stack(regs);
 
-		instrumentation_end();
+	instrumentation_begin();
+	if (unlikely(darwin_x86_handle_syscall_64(regs, nr, &unixlib)))
+		goto out_exit_prepare;
+
+	local_irq_enable();
+	if (syscall_enter_from_user_mode_work(regs, &nr) &&
+	    unlikely(!do_syscall_x64(regs, nr))) {
+		/*
+		 * The special treatment of syscall number -1 is a
+		 * historical bogosity as the original code used -1 to
+		 * indicate syscall abort, which is not distinguishable
+		 * from a syscall which is invoked with syscall number
+		 * -1. The historic behavior is to keep the return value
+		 * in regs->ax unmodified in that case, which means it's
+		 * either the preset value -ENOSYS or a value which was
+		 * written by a tracer. If the syscall number is invalid
+		 * but not -1 then overwrite any tracer modification.
+		 */
+		if (!do_syscall_x32(regs, nr) && nr != -1L)
+			regs->ax = -ENOSYS;
 	}
-	syscall_exit_to_user_mode(regs);
+	if (unlikely(unixlib))
+		darwin_unixlib_syscall_exit();
+	syscall_exit_to_user_mode_work(regs);
+
+out_exit_prepare:
+	local_irq_disable();
+	syscall_exit_to_user_mode_prepare(regs);
+	instrumentation_end();
+	exit_to_user_mode();
 
 	/*
 	 * Check that the register state is valid for using SYSRET to exit

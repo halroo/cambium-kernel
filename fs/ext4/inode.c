@@ -21,6 +21,7 @@
 
 #include <linux/fs.h>
 #include <linux/mount.h>
+#include <linux/darwin.h>
 #include <linux/time.h>
 #include <linux/highuid.h>
 #include <linux/pagemap.h>
@@ -5467,6 +5468,14 @@ struct inode *__ext4_iget(struct super_block *sb, unsigned long ino,
 		 * not initialized on a new filesystem. */
 	}
 	ei->i_flags = le32_to_cpu(raw_inode->i_flags);
+#ifdef CONFIG_BINFMT_MACHO
+	ei->i_macho_bsd_flags = 0;
+	ei->i_macho_bsd_flags_seq = 0;
+#if (BITS_PER_LONG < 64)
+	ext4_clear_inode_state(inode, EXT4_STATE_MACHO_BSD_FLAGS_VALID);
+	ext4_clear_inode_state(inode, EXT4_STATE_MACHO_BSD_FLAGS_PRESENT);
+#endif
+#endif
 	ext4_set_inode_flags(inode, true);
 	/* Detect invalid flag combination - can't have both inline data and extents */
 	if (ext4_test_inode_flag(inode, EXT4_INODE_INLINE_DATA) &&
@@ -5693,6 +5702,30 @@ struct inode *__ext4_iget(struct super_block *sb, unsigned long ino,
 	}
 	if (ret)
 		goto bad_inode;
+#ifdef CONFIG_BINFMT_MACHO
+	/* EA inodes hold values for other inodes and cannot have xattrs. */
+	if (!is_special_ino(sb, ino) && !ext4_test_inode_flag(inode, EXT4_INODE_EA_INODE)) {
+		if (!ext4_test_inode_state(inode, EXT4_STATE_XATTR) && !ei->i_file_acl) {
+			ext4_set_inode_state(inode, EXT4_STATE_MACHO_BSD_FLAGS_VALID);
+			ext4_set_inode_state(inode, EXT4_STATE_MACHO_NO_USER_XATTR);
+			ext4_set_inode_state(inode, EXT4_STATE_MACHO_NO_ANY_XATTR);
+		} else {
+			if (S_ISREG(inode->i_mode)) {
+				ret = ext4_darwin_acl_load(inode);
+				if (ret)
+					goto bad_inode;
+			}
+			if (sb->s_iflags & SB_I_MACHO_BSD_FLAGS) {
+				u32 bsd_flags;
+
+				ret = ext4_macho_get_bsd_flags(inode, &bsd_flags);
+				if (ret)
+					goto bad_inode;
+				ext4_macho_set_nounlink(inode, bsd_flags);
+			}
+		}
+	}
+#endif
 	brelse(iloc.bh);
 	/* Initialize the "no ACL's" state for the simple cases */
 	if (!ext4_test_inode_state(inode, EXT4_STATE_XATTR) && !ei->i_file_acl)
@@ -6025,12 +6058,27 @@ int ext4_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (unlikely(error))
 		return error;
 
+	if (ia_valid & ATTR_BTIME) {
+		struct ext4_inode *raw_inode;
+		struct ext4_inode_info *ei = EXT4_I(inode);
+
+		/* Old inode layouts must fail before any of the other attributes change. */
+		if (!EXT4_FITS_IN_INODE(raw_inode, ei, i_crtime))
+			return -EOPNOTSUPP;
+		if (!EXT4_FITS_IN_INODE(raw_inode, ei, i_crtime_extra)) {
+			attr->ia_btime.tv_sec = clamp_t(time64_t, attr->ia_btime.tv_sec,
+						       EXT4_TIMESTAMP_MIN,
+						       EXT4_NON_EXTRA_TIMESTAMP_MAX);
+			attr->ia_btime.tv_nsec = 0;
+		}
+	}
+
 	if (unlikely(IS_IMMUTABLE(inode)))
 		return -EPERM;
 
 	if (unlikely(IS_APPEND(inode) &&
 		     (ia_valid & (ATTR_MODE | ATTR_UID |
-				  ATTR_GID | ATTR_TIMES_SET))))
+				  ATTR_GID | ATTR_TIMES_SET | ATTR_BTIME))))
 		return -EPERM;
 
 	error = setattr_prepare(idmap, dentry, attr);
@@ -6040,6 +6088,14 @@ int ext4_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	error = fscrypt_prepare_setattr(dentry, attr);
 	if (error)
 		return error;
+
+#ifdef CONFIG_BINFMT_MACHO
+	if (ia_valid & ATTR_MACHO_FLAGS) {
+		if (ia_valid & ~(ATTR_MACHO_FLAGS | ATTR_CTIME))
+			return -EOPNOTSUPP;
+		return ext4_macho_set_bsd_flags(inode, attr->ia_macho_flags);
+	}
+#endif
 
 	if (is_quota_modification(idmap, inode, attr)) {
 		error = dquot_initialize(inode);
@@ -6235,6 +6291,8 @@ out_mmap_sem:
 		if (inc_ivers)
 			inode_inc_iversion(inode);
 		setattr_copy(idmap, inode, attr);
+		if (ia_valid & ATTR_BTIME)
+			EXT4_I(inode)->i_crtime = attr->ia_btime;
 		mark_inode_dirty(inode);
 	}
 
@@ -6245,7 +6303,7 @@ out_mmap_sem:
 	if (orphan && inode->i_nlink)
 		ext4_orphan_del(NULL, inode);
 
-	if (!error && (ia_valid & ATTR_MODE))
+	if (!error && (ia_valid & ATTR_MODE) && !S_ISLNK(inode->i_mode))
 		rc = posix_acl_chmod(idmap, dentry, inode->i_mode);
 
 err_out:

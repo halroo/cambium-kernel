@@ -17,6 +17,8 @@
 
 #include <linux/atomic.h>
 
+struct darwin_fdtable;
+
 /*
  * The default fd array needs to be at least BITS_PER_LONG,
  * as this is the granularity returned by copy_fdset().
@@ -26,6 +28,9 @@
 struct fdtable {
 	unsigned int max_fds;
 	struct file __rcu **fd;      /* current fd array */
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_fdtable *darwin;
+#endif
 	unsigned long *close_on_exec;
 	unsigned long *open_fds;
 	unsigned long *full_fds_bits;
@@ -104,7 +109,8 @@ int unshare_files(void);
 struct fd_range {
 	unsigned int from, to;
 };
-struct files_struct *dup_fd(struct files_struct *, struct fd_range *) __latent_entropy;
+struct files_struct *alloc_empty_files(void);
+struct files_struct *dup_fd(struct files_struct *, struct fd_range *, bool) __latent_entropy;
 void do_close_on_exec(struct files_struct *);
 int iterate_fd(struct files_struct *, unsigned,
 		int (*)(const void *, struct file *, unsigned),

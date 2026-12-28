@@ -107,6 +107,21 @@ LSM_HOOK(int, 0, path_rename, const struct path *old_dir,
 LSM_HOOK(int, 0, path_chmod, const struct path *path, umode_t mode)
 LSM_HOOK(int, 0, path_chown, const struct path *path, kuid_t uid, kgid_t gid)
 LSM_HOOK(int, 0, path_chroot, const struct path *path)
+LSM_HOOK(int, 0, path_open_perm, const struct path *path, int acc_mode,
+	 int flag)
+LSM_HOOK(int, 0, path_getattr, const struct path *path)
+LSM_HOOK(int, 0, path_access, const struct path *path, int mode)
+LSM_HOOK(int, 0, path_readlink, const struct path *path)
+LSM_HOOK(int, 0, path_follow_link, const struct path *link, bool rcu)
+LSM_HOOK(int, 0, path_getxattr, const struct path *path, const char *name)
+LSM_HOOK(int, 0, path_listxattr, const struct path *path)
+LSM_HOOK(int, 0, path_setxattr, const struct path *path, const char *name,
+	 const void *value, size_t size, int flags)
+LSM_HOOK(int, 0, path_removexattr, const struct path *path, const char *name)
+LSM_HOOK(int, 0, path_utimes, const struct path *path)
+LSM_HOOK(int, 0, path_statfs, const struct path *path)
+LSM_HOOK(int, 0, path_automount, const struct path *path)
+LSM_HOOK(int, 0, path_umount, const struct path *covered, int flags)
 #endif /* CONFIG_SECURITY_PATH */
 
 /* Needed for inode based security check */
@@ -285,6 +300,7 @@ LSM_HOOK(int, 0, shm_associate, struct kern_ipc_perm *perm, int shmflg)
 LSM_HOOK(int, 0, shm_shmctl, struct kern_ipc_perm *perm, int cmd)
 LSM_HOOK(int, 0, shm_shmat, struct kern_ipc_perm *perm, char __user *shmaddr,
 	 int shmflg)
+LSM_HOOK(int, 0, shm_shmdt, struct kern_ipc_perm *perm)
 LSM_HOOK(int, 0, sem_alloc_security, struct kern_ipc_perm *perm)
 LSM_HOOK(void, LSM_RET_VOID, sem_free_security, struct kern_ipc_perm *perm)
 LSM_HOOK(int, 0, sem_associate, struct kern_ipc_perm *perm, int semflg)
@@ -331,6 +347,7 @@ LSM_HOOK(int, 0, unix_find, const struct path *path, struct sock *other,
 LSM_HOOK(int, 0, unix_stream_connect, struct sock *sock, struct sock *other,
 	 struct sock *newsk)
 LSM_HOOK(int, 0, unix_may_send, struct socket *sock, struct socket *other)
+LSM_HOOK(int, 0, socket_pre_create, int family, int type, int protocol)
 LSM_HOOK(int, 0, socket_create, int family, int type, int protocol, int kern)
 LSM_HOOK(int, 0, socket_post_create, struct socket *sock, int family, int type,
 	 int protocol, int kern)

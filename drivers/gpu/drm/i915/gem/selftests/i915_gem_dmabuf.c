@@ -4,6 +4,10 @@
  * Copyright © 2016 Intel Corporation
  */
 
+#include <drm/intel/i915_prime_selftest.h>
+#include <linux/mman.h>
+#include <linux/uaccess.h>
+
 #include "i915_drv.h"
 #include "i915_selftest.h"
 #include "gem/i915_gem_context.h"
@@ -524,6 +528,90 @@ err_obj:
 	i915_gem_object_put(obj);
 	return err;
 }
+
+#if IS_ENABLED(CONFIG_DARWIN_REMOTE_PRIME_SELFTEST)
+/*
+ * Exercise the non-LMEM production PRIME mmap callback with a real shmem
+ * GEM object. The mock device supplies the driver context; no engine is run.
+ */
+static int mock_prime_mmap_shmem(struct drm_i915_private *i915)
+{
+	struct drm_i915_gem_object *obj;
+	struct vm_area_struct *vma;
+	struct dma_buf *buf;
+	unsigned long addr;
+	u32 value;
+	loff_t pos = 0;
+	int err;
+
+	if (HAS_LMEM(i915))
+		return -EOPNOTSUPP;
+	obj = i915_gem_object_create_shmem(i915, PAGE_SIZE);
+	if (IS_ERR(obj))
+		return PTR_ERR(obj);
+	buf = i915_gem_prime_export(&obj->base, O_RDWR);
+	if (IS_ERR(buf)) {
+		err = PTR_ERR(buf);
+		goto put_obj;
+	}
+	addr = vm_mmap(buf->file, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+		       MAP_SHARED, 0);
+	if (IS_ERR_VALUE(addr)) {
+		err = (long)addr;
+		goto put_buf;
+	}
+	mmap_read_lock(current->mm);
+	vma = vma_lookup(current->mm, addr);
+	err = vma && obj->base.filp && vma->vm_file == obj->base.filp &&
+	      vma->vm_file != buf->file ? 0 : -EUCLEAN;
+	mmap_read_unlock(current->mm);
+	if (!err && put_user(0xa135c201U, (u32 __user *)addr))
+		err = -EFAULT;
+	if (!err && (kernel_read(obj->base.filp, &value, sizeof(value), &pos)
+		     != sizeof(value) || value != 0xa135c201U))
+		err = -EIO;
+	vm_munmap(addr, PAGE_SIZE);
+put_buf:
+	dma_buf_put(buf);
+put_obj:
+	i915_gem_object_put(obj);
+	return err;
+}
+
+/*
+ * Re-exporting an imported GEM handle normally returns its original DMA-BUF.
+ * The import and the native i915 exporter are consequently two distinct
+ * ownership checks. Serialize the lifetime of the upstream mock device.
+ */
+int i915_mock_prime_mmap_ownership(struct dma_buf *foreign)
+{
+	static DEFINE_MUTEX(test_lock);
+	struct drm_i915_private *i915;
+	struct drm_gem_object *import;
+	int err = -ENOMEM;
+
+	if (!current->mm || !foreign || foreign->ops == &i915_dmabuf_ops)
+		return -EINVAL;
+	guard(mutex)(&test_lock);
+	i915 = mock_gem_device();
+	if (!i915)
+		return -ENOMEM;
+	import = i915_gem_prime_import(&i915->drm, foreign);
+	if (IS_ERR(import)) {
+		err = PTR_ERR(import);
+	} else {
+		err = import->import_attach &&
+		      import->import_attach->dmabuf == foreign &&
+		      import->import_attach->dev == i915->drm.dev ? 0 : -EUCLEAN;
+		if (!err)
+			err = mock_prime_mmap_shmem(i915);
+		drm_gem_object_put(import);
+	}
+	mock_destroy_device(i915);
+	return err;
+}
+EXPORT_SYMBOL_GPL(i915_mock_prime_mmap_ownership);
+#endif
 
 int i915_gem_dmabuf_mock_selftests(void)
 {

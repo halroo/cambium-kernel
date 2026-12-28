@@ -664,8 +664,27 @@ ext4_xattr_ibody_get(struct inode *inode, int name_index, const char *name,
 	end = ITAIL(inode, raw_inode);
 	entry = IFIRST(header);
 	error = xattr_find_entry(inode, &entry, end, name_index, name, 0);
-	if (error)
+	if (error) {
+#ifdef CONFIG_BINFMT_MACHO
+		if (error == -ENODATA && name_index == EXT4_XATTR_INDEX_USER &&
+		    !EXT4_I(inode)->i_file_acl &&
+		    header->h_magic == cpu_to_le32(EXT4_XATTR_MAGIC)) {
+			struct ext4_xattr_entry *e = IFIRST(header);
+			bool has_user = false;
+
+			for (; (void *)e < end && !IS_LAST_ENTRY(e); e = EXT4_XATTR_NEXT(e)) {
+				if ((void *)EXT4_XATTR_NEXT(e) > end ||
+				    e->e_name_index == EXT4_XATTR_INDEX_USER) {
+					has_user = true;
+					break;
+				}
+			}
+			if (!has_user)
+				ext4_set_inode_state(inode, EXT4_STATE_MACHO_NO_USER_XATTR);
+		}
+#endif
 		goto cleanup;
+	}
 	size = le32_to_cpu(entry->e_value_size);
 	error = -ERANGE;
 	if (unlikely(size > EXT4_XATTR_SIZE_MAX))
@@ -715,6 +734,13 @@ ext4_xattr_get(struct inode *inode, int name_index, const char *name,
 
 	if (strlen(name) > 255)
 		return -ERANGE;
+
+#ifdef CONFIG_BINFMT_MACHO
+	if (ext4_test_inode_state(inode, EXT4_STATE_MACHO_NO_ANY_XATTR) ||
+	    (name_index == EXT4_XATTR_INDEX_USER &&
+	     ext4_test_inode_state(inode, EXT4_STATE_MACHO_NO_USER_XATTR)))
+		return -ENODATA;
+#endif
 
 	down_read(&EXT4_I(inode)->xattr_sem);
 	error = ext4_xattr_ibody_get(inode, name_index, name, buffer,
@@ -824,6 +850,11 @@ ssize_t
 ext4_listxattr(struct dentry *dentry, char *buffer, size_t buffer_size)
 {
 	int ret, ret2;
+
+#ifdef CONFIG_BINFMT_MACHO
+	if (ext4_test_inode_state(d_inode(dentry), EXT4_STATE_MACHO_NO_ANY_XATTR))
+		return 0;
+#endif
 
 	down_read(&EXT4_I(d_inode(dentry))->xattr_sem);
 	ret = ret2 = ext4_xattr_ibody_list(dentry, buffer, buffer_size);
@@ -2374,6 +2405,14 @@ ext4_xattr_set_handle(handle_t *handle, struct inode *inode, int name_index,
 		return -ERANGE;
 
 	ext4_write_lock_xattr(inode, &no_expand);
+#ifdef CONFIG_BINFMT_MACHO
+	if (value) {
+		ext4_clear_inode_state(inode, EXT4_STATE_MACHO_NO_ANY_XATTR);
+		if (name_index == EXT4_XATTR_INDEX_USER)
+			ext4_clear_inode_state(inode, EXT4_STATE_MACHO_NO_USER_XATTR);
+		smp_mb__after_atomic();
+	}
+#endif
 
 	/* Check journal credits under write lock. */
 	if (ext4_handle_valid(handle)) {

@@ -77,7 +77,8 @@ static int ext4_sync_parent(struct inode *inode)
 }
 
 static int ext4_fsync_nojournal(struct file *file, loff_t start, loff_t end,
-				int datasync, bool *needs_barrier)
+				bool datasync, bool ordered_only,
+				bool explicit_full, bool *needs_barrier)
 {
 	struct inode *inode = file->f_inode;
 	int ret;
@@ -87,27 +88,44 @@ static int ext4_fsync_nojournal(struct file *file, loff_t start, loff_t end,
 		return ret;
 	ret = ext4_sync_parent(inode);
 
-	if (test_opt(inode->i_sb, BARRIER))
+	if (!ordered_only && (test_opt(inode->i_sb, BARRIER) || explicit_full))
 		*needs_barrier = true;
 
 	return ret;
 }
 
 static int ext4_fsync_journal(struct inode *inode, bool datasync,
-			     bool *needs_barrier)
+			      bool ordered_only, bool explicit_full,
+			      bool *needs_barrier)
 {
 	struct ext4_inode_info *ei = EXT4_I(inode);
 	journal_t *journal = EXT4_SB(inode->i_sb)->s_journal;
 	tid_t commit_tid = datasync ? ei->i_datasync_tid : ei->i_sync_tid;
 
+	if (ordered_only) {
+		if (!S_ISREG(inode->i_mode))
+			return jbd2_journal_force_commit_ordered(journal);
+		return jbd2_complete_transaction_ordered(journal, commit_tid);
+	}
+
 	/*
 	 * Fastcommit does not really support fsync on directories or other
 	 * special files. Force a full commit.
 	 */
-	if (!S_ISREG(inode->i_mode))
-		return ext4_force_commit(inode->i_sb);
+	if (!S_ISREG(inode->i_mode)) {
+		tid_t prev_flushed = READ_ONCE(journal->j_flushed_sequence);
+		int ret = ext4_force_commit(inode->i_sb);
 
-	if (journal->j_flags & JBD2_BARRIER &&
+		if (!ret && (journal->j_flags & JBD2_BARRIER) &&
+		    (tid_gt(READ_ONCE(journal->j_commit_sequence),
+			    READ_ONCE(journal->j_flushed_sequence)) ||
+		     (explicit_full &&
+		      READ_ONCE(journal->j_flushed_sequence) == prev_flushed)))
+			*needs_barrier = true;
+		return ret;
+	}
+
+	if ((journal->j_flags & JBD2_BARRIER) &&
 	    !jbd2_trans_will_send_data_barrier(journal, commit_tid))
 		*needs_barrier = true;
 
@@ -129,7 +147,12 @@ int ext4_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 {
 	int ret = 0, err;
 	bool needs_barrier = false;
+	bool ordered_only = (datasync & VFS_FSYNC_ORDERED) != 0;
+	bool explicit_full = (datasync & VFS_FSYNC_FULLFLUSH) != 0;
+	bool datasync_only =
+		(datasync & ~(VFS_FSYNC_ORDERED | VFS_FSYNC_FULLFLUSH)) != 0;
 	struct inode *inode = file->f_mapping->host;
+	journal_t *journal = EXT4_SB(inode->i_sb)->s_journal;
 
 	ret = ext4_emergency_state(inode->i_sb);
 	if (unlikely(ret))
@@ -137,7 +160,7 @@ int ext4_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 
 	ASSERT(ext4_journal_current_handle() == NULL);
 
-	trace_ext4_sync_file_enter(file, datasync);
+	trace_ext4_sync_file_enter(file, datasync_only);
 
 	if (sb_rdonly(inode->i_sb))
 		goto out;
@@ -146,8 +169,9 @@ int ext4_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 	if (ret)
 		goto out;
 
-	if (!EXT4_SB(inode->i_sb)->s_journal) {
-		ret = ext4_fsync_nojournal(file, start, end, datasync,
+	if (!journal) {
+		ret = ext4_fsync_nojournal(file, start, end, datasync_only,
+					   ordered_only, explicit_full,
 					   &needs_barrier);
 		if (needs_barrier)
 			goto issue_flush;
@@ -159,11 +183,24 @@ int ext4_sync_file(struct file *file, loff_t start, loff_t end, int datasync)
 	 *  Metadata is in the journal, we wait for proper transaction to
 	 *  commit here.
 	 */
-	ret = ext4_fsync_journal(inode, datasync, &needs_barrier);
+	ret = ext4_fsync_journal(inode, datasync_only, ordered_only,
+				 explicit_full, &needs_barrier);
+	if (!ordered_only && !needs_barrier &&
+	    (journal->j_flags & JBD2_BARRIER) &&
+	    tid_gt(READ_ONCE(journal->j_commit_sequence),
+		   READ_ONCE(journal->j_flushed_sequence)))
+		needs_barrier = true;
 
 issue_flush:
 	if (needs_barrier) {
+		tid_t flushed_seq = journal ?
+			READ_ONCE(journal->j_commit_sequence) : 0;
+
 		err = blkdev_issue_flush(inode->i_sb->s_bdev);
+		if (!err && journal && journal->j_dev != inode->i_sb->s_bdev)
+			err = blkdev_issue_flush(journal->j_dev);
+		if (!err && journal)
+			jbd2_journal_mark_flushed(journal, flushed_seq);
 		if (!ret)
 			ret = err;
 	}

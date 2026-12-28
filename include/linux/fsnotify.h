@@ -492,7 +492,7 @@ static inline void fsnotify_change(struct dentry *dentry, unsigned int ia_valid)
 	else if (ia_valid & ATTR_MTIME)
 		mask |= FS_MODIFY;
 
-	if (ia_valid & ATTR_MODE)
+	if (ia_valid & (ATTR_MODE | ATTR_BTIME))
 		mask |= FS_ATTRIB;
 
 	if (mask)

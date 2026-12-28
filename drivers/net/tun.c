@@ -42,6 +42,7 @@
 #include <linux/fcntl.h>
 #include <linux/init.h>
 #include <linux/skbuff.h>
+#include <linux/anon_inodes.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/miscdevice.h>
@@ -3593,6 +3594,9 @@ static int tun_chr_close(struct inode *inode, struct file *file)
 {
 	struct tun_file *tfile = file->private_data;
 
+	if (!tfile)
+		return 0;
+
 	tun_detach(tfile, true);
 
 	return 0;
@@ -3881,6 +3885,94 @@ struct socket *tun_get_socket(struct file *file)
 	return &tfile->socket;
 }
 EXPORT_SYMBOL_GPL(tun_get_socket);
+
+struct file *tun_kernel_open(struct net *net, u32 *unit_inout,
+			     struct net_device **dev_out)
+{
+	struct tun_struct *tun;
+	struct tun_file *tfile;
+	struct ifreq ifr = {};
+	struct file *file;
+	u32 unit;
+	int err;
+
+	if (!net || !unit_inout)
+		return ERR_PTR(-EINVAL);
+	if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
+		return ERR_PTR(-EPERM);
+
+	file = anon_inode_getfile("[tun]", &tun_fops, NULL, O_RDWR);
+	if (IS_ERR(file))
+		return file;
+
+	err = tun_chr_open(file_inode(file), file);
+	if (err) {
+		file->private_data = NULL;
+		fput(file);
+		return ERR_PTR(err);
+	}
+
+	rtnl_lock();
+	unit = *unit_inout;
+	if (!unit) {
+		u32 u;
+
+		for (u = 0; u < 1024; u++) {
+			snprintf(ifr.ifr_name, IFNAMSIZ, "utun%u", u);
+			if (!__dev_get_by_name(net, ifr.ifr_name)) {
+				unit = u + 1;
+				break;
+			}
+		}
+		if (!unit) {
+			rtnl_unlock();
+			fput(file);
+			return ERR_PTR(-EBUSY);
+		}
+	} else {
+		if (unit > 1024) {
+			rtnl_unlock();
+			fput(file);
+			return ERR_PTR(-EINVAL);
+		}
+		snprintf(ifr.ifr_name, IFNAMSIZ, "utun%u", unit - 1);
+		if (__dev_get_by_name(net, ifr.ifr_name)) {
+			rtnl_unlock();
+			fput(file);
+			return ERR_PTR(-EBUSY);
+		}
+	}
+
+	ifr.ifr_flags = IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL;
+	err = tun_set_iff(net, file, &ifr);
+	if (err) {
+		rtnl_unlock();
+		fput(file);
+		return ERR_PTR(err);
+	}
+
+	tfile = file->private_data;
+	tun = rtnl_dereference(tfile->tun);
+	if (!tun || !tun->dev) {
+		rtnl_unlock();
+		fput(file);
+		return ERR_PTR(-ENODEV);
+	}
+	err = dev_change_flags(tun->dev, tun->dev->flags | IFF_UP, NULL);
+	if (err) {
+		rtnl_unlock();
+		fput(file);
+		return ERR_PTR(err);
+	}
+	*unit_inout = unit;
+	if (dev_out) {
+		dev_hold(tun->dev);
+		*dev_out = tun->dev;
+	}
+	rtnl_unlock();
+	return file;
+}
+EXPORT_SYMBOL_GPL(tun_kernel_open);
 
 struct ptr_ring *tun_get_tx_ring(struct file *file)
 {

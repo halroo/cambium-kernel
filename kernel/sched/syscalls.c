@@ -13,6 +13,8 @@
 
 #include <uapi/linux/sched/types.h>
 
+#include <linux/darwin.h>
+
 #include "sched.h"
 #include "autogroup.h"
 
@@ -279,7 +281,7 @@ static bool check_same_owner(struct task_struct *p)
 	const struct cred *cred = current_cred(), *pcred;
 	guard(rcu)();
 
-	pcred = __task_cred(p);
+	pcred = darwin_task_cred_rcu(p);
 	return (uid_eq(cred->euid, pcred->euid) ||
 		uid_eq(cred->euid, pcred->uid));
 }

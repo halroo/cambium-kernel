@@ -8,6 +8,7 @@
  * Copyright 2009-2010 Canonical Ltd.
  */
 
+#include <linux/ptrace.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/file.h>
@@ -48,7 +49,7 @@ static const char * const CONFLICTING_ATTACH_STR_UX =
  * Returns: %0 or error if change not allowed
  */
 static int may_change_ptraced_domain(const struct cred *to_cred,
-				     struct aa_label *to_label,
+				     struct aa_label *to_label, bool exec,
 				     const char **info)
 {
 	struct task_struct *tracer;
@@ -58,7 +59,7 @@ static int may_change_ptraced_domain(const struct cred *to_cred,
 	int error = 0;
 
 	rcu_read_lock();
-	tracer = ptrace_parent(current);
+	tracer = ptrace_parent(exec ? ptrace_exec_target(current) : current);
 	if (tracer) {
 		/* released below */
 		tracerl = aa_get_task_label(tracer);
@@ -1062,7 +1063,7 @@ int apparmor_bprm_creds_for_exec(struct linux_binprm *bprm)
 
 	if (bprm->unsafe & (LSM_UNSAFE_PTRACE)) {
 		/* TODO: test needs to be profile of label to new */
-		error = may_change_ptraced_domain(bprm->cred, new, &info);
+		error = may_change_ptraced_domain(bprm->cred, new, true, &info);
 		if (error)
 			goto audit;
 	}
@@ -1372,7 +1373,7 @@ int aa_change_hat(const char *hats[], int count, u64 token, int flags)
 		}
 
 		/* target cred is the same as current except new label */
-		error = may_change_ptraced_domain(subj_cred, new, &info);
+		error = may_change_ptraced_domain(subj_cred, new, false, &info);
 		if (error)
 			goto fail;
 
@@ -1579,7 +1580,7 @@ int aa_change_profile(const char *fqname, int flags)
 
 check:
 	/* check if tracing task is allowed to trace target domain */
-	error = may_change_ptraced_domain(subj_cred, target, &info);
+	error = may_change_ptraced_domain(subj_cred, target, false, &info);
 	if (error && !fn_for_each_in_scope(label, profile,
 					COMPLAIN_MODE(profile)))
 		goto audit;

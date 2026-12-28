@@ -38,6 +38,13 @@ acpi_status acpi_hw_legacy_sleep(u8 sleep_state)
 
 	ACPI_FUNCTION_TRACE(hw_legacy_sleep);
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		ACPI_WARNING((AE_INFO,
+			      "baremetal-hw-guard: blocked acpi_hw_legacy_sleep(S%u)",
+			      sleep_state));
+		return_ACPI_STATUS(AE_SUPPORT);
+	}
+
 	sleep_type_reg_info =
 	    acpi_hw_get_bit_register_info(ACPI_BITREG_SLEEP_TYPE);
 	sleep_enable_reg_info =

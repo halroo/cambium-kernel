@@ -765,6 +765,11 @@ int hibernate(void)
 	unsigned int sleep_flags;
 	int error;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_warn_ratelimited("baremetal-hw-guard: blocking hibernate()\n");
+		return -EPERM;
+	}
+
 	if (!hibernation_available()) {
 		pm_pr_dbg("Hibernation not available.\n");
 		return -EPERM;

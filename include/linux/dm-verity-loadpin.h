@@ -17,8 +17,15 @@ struct dm_verity_loadpin_trusted_root_digest {
 
 #if IS_ENABLED(CONFIG_SECURITY_LOADPIN_VERITY)
 bool dm_verity_loadpin_is_bdev_trusted(struct block_device *bdev);
+bool dm_verity_loadpin_matches_root(struct block_device *bdev, const u8 *digest,
+				  unsigned int len);
 #else
 static inline bool dm_verity_loadpin_is_bdev_trusted(struct block_device *bdev)
+{
+	return false;
+}
+static inline bool dm_verity_loadpin_matches_root(struct block_device *bdev,
+						 const u8 *digest, unsigned int len)
 {
 	return false;
 }

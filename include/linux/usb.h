@@ -27,6 +27,20 @@
 struct usb_device;
 struct usb_driver;
 
+/* Check a device's type before using to_usb_device() or to_usb_interface(). */
+extern const struct device_type usb_device_type;
+extern const struct device_type usb_if_device_type;
+
+static inline int is_usb_device(const struct device *dev)
+{
+	return dev->type == &usb_device_type;
+}
+
+static inline int is_usb_interface(const struct device *dev)
+{
+	return dev->type == &usb_if_device_type;
+}
+
 /*-------------------------------------------------------------------------*/
 
 /*

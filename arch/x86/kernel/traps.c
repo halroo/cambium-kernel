@@ -24,6 +24,7 @@
 #include <linux/kernel.h>
 #include <linux/export.h>
 #include <linux/ptrace.h>
+#include <linux/darwin.h>
 #include <linux/uprobes.h>
 #include <linux/string.h>
 #include <linux/delay.h>
@@ -997,7 +998,8 @@ static void do_int3_user(struct pt_regs *regs)
 		return;
 
 	cond_local_irq_enable(regs);
-	do_trap(X86_TRAP_BP, SIGTRAP, "int3", regs, 0, 0, NULL);
+	if (!darwin_x86_debug_trap(regs, X86_TRAP_BP))
+		do_trap(X86_TRAP_BP, SIGTRAP, "int3", regs, 0, 0, NULL);
 	cond_local_irq_disable(regs);
 }
 
@@ -1354,6 +1356,9 @@ static noinstr void exc_debug_user(struct pt_regs *regs, unsigned long dr6)
 
 	/* Add the virtual_dr6 bits for signals. */
 	dr6 |= current->thread.virtual_dr6;
+	if ((dr6 & (DR_STEP | DR_TRAP_BITS)) == DR_STEP &&
+	    darwin_x86_debug_trap(regs, X86_TRAP_DB))
+		goto out_irq;
 	if (dr6 & (DR_STEP | DR_TRAP_BITS) || icebp)
 		send_sigtrap(regs, 0, get_si_code(dr6));
 

@@ -251,12 +251,13 @@ casefold          Enable casefold support at this mount point using the given
 strict_encoding   Enable strict encoding at this mount point (disabled by
                   default). In this mode, the filesystem refuses to create file
                   and directory with names containing invalid UTF-8 characters.
+root_casefold     Create the root directory with the casefold flag already
+                  set. Requires casefold and CONFIG_TMPFS_XATTR.
 ================= ==============================================================
 
-This option doesn't render the entire filesystem case-insensitive. One needs to
-still set the casefold flag per directory, by flipping the +F attribute in an
-empty directory. Nevertheless, new directories will inherit the attribute. The
-mountpoint itself cannot be made case-insensitive.
+With casefold alone, set the +F attribute on an empty directory to enable
+case-insensitive lookups there. With root_casefold, lookups are case-insensitive
+from the root of the new mount. New directories inherit the attribute.
 
 Example::
 

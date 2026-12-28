@@ -1632,7 +1632,11 @@ static int hook_path_rename(const struct path *const old_dir,
 			    struct dentry *const new_dentry,
 			    const unsigned int flags)
 {
-	/* old_dir refers to old_dentry->d_parent and new_dir->mnt */
+	/* The access comparison below builds both hierarchies in one mount. */
+	if (old_dir->mnt != new_dir->mnt &&
+	    landlock_get_applicable_subject(current_cred(), any_fs, NULL))
+		return -EXDEV;
+
 	return current_check_refer_path(old_dentry, new_dir, new_dentry, true,
 					!!(flags & RENAME_EXCHANGE),
 					!!(flags & RENAME_WHITEOUT));

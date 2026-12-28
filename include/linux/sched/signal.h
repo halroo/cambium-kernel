@@ -92,7 +92,12 @@ struct core_state {
  * sighand_struct is always a proper superset of
  * the locking of signal_struct.
  */
+struct darwin_proc;
+
 struct signal_struct {
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_proc __rcu *darwin;
+#endif
 	refcount_t		sigcnt;
 	atomic_t		live;
 	int			nr_threads;
@@ -133,7 +138,7 @@ struct signal_struct {
 	 */
 	bool			is_child_subreaper;
 	bool			has_child_subreaper;
-	unsigned int		autoreap:1;
+	bool			autoreap;
 
 #ifdef CONFIG_POSIX_TIMERS
 

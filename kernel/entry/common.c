@@ -6,6 +6,7 @@
 #include <linux/jump_label.h>
 #include <linux/kmsan.h>
 #include <linux/livepatch.h>
+#include <linux/darwin.h>
 #include <linux/resume_user_mode.h>
 #include <linux/tick.h>
 
@@ -100,8 +101,11 @@ __always_inline unsigned long exit_to_user_mode_loop(struct pt_regs *regs,
 	for (;;) {
 		ti_work = __exit_to_user_mode_loop(regs, ti_work);
 
-		if (likely(!rseq_exit_to_user_mode_restart(regs, ti_work)))
-			return ti_work;
+		if (likely(!rseq_exit_to_user_mode_restart(regs, ti_work))) {
+			if (likely(!darwin_thread_park(regs)))
+				return ti_work;
+			tick_nohz_user_enter_prepare();
+		}
 		ti_work = read_thread_flags();
 	}
 }

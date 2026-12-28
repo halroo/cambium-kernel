@@ -34,6 +34,7 @@
 #include <linux/rculist.h>
 #include <linux/memblock.h>
 #include <linux/pid_namespace.h>
+#include <linux/darwin.h>
 #include <linux/init_task.h>
 #include <linux/syscalls.h>
 #include <linux/proc_ns.h>
@@ -94,6 +95,7 @@ void put_pid(struct pid *pid)
 
 	ns = pid->numbers[pid->level].ns;
 	if (refcount_dec_and_test(&pid->count)) {
+		darwin_session_release(pid);
 		pidfs_free_pid(pid);
 		kmem_cache_free(ns->pid_cachep, pid);
 		put_pid_ns(ns);
@@ -191,6 +193,7 @@ struct pid *alloc_pid(struct pid_namespace *ns, pid_t *arg_set_tid,
 
 	get_pid_ns(ns);
 	pid->level = ns->level;
+	darwin_pid_init(pid);
 	refcount_set(&pid->count, 1);
 	spin_lock_init(&pid->lock);
 	for (type = 0; type < PIDTYPE_MAX; ++type)
@@ -861,7 +864,8 @@ static struct file *__pidfd_fget(struct task_struct *task, int fd)
 	else if (task->flags & PF_EXITING)
 		file = ERR_PTR(-ESRCH);
 	else
-		file = fget_task(task, fd);
+		/* pidfd_getfd duplicates a live source slot. */
+		file = fget_task_darwin_allowed(task, fd, DARWIN_GUARD_DUP);
 
 	up_read(&task->signal->exec_update_lock);
 

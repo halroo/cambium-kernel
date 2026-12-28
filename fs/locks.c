@@ -54,6 +54,7 @@
 #include <linux/filelock.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/darwin.h>
 #include <linux/security.h>
 #include <linux/slab.h>
 #include <linux/syscalls.h>
@@ -68,6 +69,8 @@
 #include <trace/events/filelock.h>
 
 #include <linux/uaccess.h>
+
+#include "internal.h"
 
 static struct file_lock *file_lock(struct file_lock_core *flc)
 {
@@ -290,6 +293,17 @@ struct file_lock *locks_alloc_lock(void)
 	return fl;
 }
 EXPORT_SYMBOL_GPL(locks_alloc_lock);
+
+static struct file_lock *locks_alloc_lock_nowait(void)
+{
+	struct file_lock *fl = kmem_cache_zalloc(filelock_cache,
+						 GFP_NOWAIT | __GFP_NOWARN);
+
+	if (fl)
+		locks_init_lock_heads(&fl->c);
+
+	return fl;
+}
 
 /* Allocate an empty lock structure. */
 struct file_lease *locks_alloc_lease(void)
@@ -557,8 +571,8 @@ static int flock64_to_posix_lock(struct file *filp, struct file_lock *fl,
 /* Verify a "struct flock" and copy it to a "struct file_lock" as a POSIX
  * style lock.
  */
-static int flock_to_posix_lock(struct file *filp, struct file_lock *fl,
-			       struct flock *l)
+int flock_to_posix_lock(struct file *filp, struct file_lock *fl,
+			struct flock *l)
 {
 	struct flock64 ll = {
 		.l_type = l->l_type,
@@ -1198,6 +1212,8 @@ out:
 	if (new_fl)
 		locks_free_lock(new_fl);
 	locks_dispose_list(&dispose);
+	if (found && lock_is_unlock(request) && !error)
+		macho_vnode_notify_inode(inode, MACHO_VNODE_NOTE_FUNLOCK);
 	trace_flock_lock_inode(inode, request, error);
 	return error;
 }
@@ -1205,6 +1221,7 @@ out:
 static int posix_lock_inode(struct inode *inode, struct file_lock *request,
 			    struct file_lock *conflock)
 {
+	struct file_lock * const orig_request = request;
 	struct file_lock *fl, *tmp;
 	struct file_lock *new_fl = NULL;
 	struct file_lock *new_fl2 = NULL;
@@ -1213,6 +1230,8 @@ static int posix_lock_inode(struct inode *inode, struct file_lock *request,
 	struct file_lock_context *ctx;
 	int error;
 	bool added = false;
+	bool unlocked_ofd;
+	bool need_fl, need_fl2;
 	LIST_HEAD(dispose);
 	void *owner;
 	void (*func)(void);
@@ -1221,20 +1240,11 @@ static int posix_lock_inode(struct inode *inode, struct file_lock *request,
 	if (!ctx)
 		return lock_is_unlock(request) ? 0 : -ENOMEM;
 
-	/*
-	 * We may need two file_lock structures for this operation,
-	 * so we get them in advance to avoid races.
-	 *
-	 * In some cases we can be sure, that no new locks will be needed
-	 */
-	if (!(request->c.flc_flags & FL_ACCESS) &&
-	    (request->c.flc_type != F_UNLCK ||
-	     request->fl_start != 0 || request->fl_end != OFFSET_MAX)) {
-		new_fl = locks_alloc_lock();
-		new_fl2 = locks_alloc_lock();
-	}
-
 retry:
+	request = orig_request;
+	left = NULL;
+	right = NULL;
+	added = false;
 	percpu_down_read(&file_rwsem);
 	spin_lock(&ctx->flc_lock);
 	/*
@@ -1360,15 +1370,36 @@ retry:
 					continue;
 				}
 				/*
+				 * Exact-range upgrade/downgrade with no custom
+				 * lock/owner callbacks or queued blockers can
+				 * update the existing node in place.
+				 */
+				if (fl->fl_start == request->fl_start &&
+				    fl->fl_end == request->fl_end &&
+				    !fl->fl_ops && !fl->fl_lmops &&
+				    !request->fl_ops && !request->fl_lmops &&
+				    list_empty(&fl->c.flc_blocked_requests)) {
+					fl->c.flc_type = request->c.flc_type;
+					fl->c.flc_pid = request->c.flc_pid;
+					fl->c.flc_file = request->c.flc_file;
+					fl->c.flc_flags = request->c.flc_flags;
+					locks_move_blocks(fl, request);
+					request = fl;
+					added = true;
+					continue;
+				}
+				/*
 				 * Replace the old lock with new_fl, and
 				 * remove the old one. It's safe to do the
 				 * insert here since we know that we won't be
 				 * using new_fl later, and that the lock is
 				 * just replacing an existing lock.
 				 */
-				error = -ENOLCK;
-				if (!new_fl)
-					goto out;
+				if (!new_fl) {
+					new_fl = locks_alloc_lock_nowait();
+					if (unlikely(!new_fl))
+						goto alloc_retry;
+				}
 				locks_copy_lock(new_fl, request);
 				locks_move_blocks(new_fl, request);
 				request = new_fl;
@@ -1384,12 +1415,9 @@ retry:
 	/*
 	 * The above code only modifies existing locks in case of merging or
 	 * replacing. If new lock(s) need to be inserted all modifications are
-	 * done below this, so it's safe yet to bail out.
+	 * done below this, so it's safe yet to bail out or drop flc_lock to
+	 * allocate with GFP_KERNEL and retry.
 	 */
-	error = -ENOLCK; /* "no luck" */
-	if (right && left == right && !new_fl2)
-		goto out;
-
 	error = 0;
 	if (!added) {
 		if (lock_is_unlock(request)) {
@@ -1397,11 +1425,18 @@ retry:
 				error = -ENOENT;
 			goto out;
 		}
-
 		if (!new_fl) {
-			error = -ENOLCK;
-			goto out;
+			new_fl = locks_alloc_lock_nowait();
+			if (unlikely(!new_fl))
+				goto alloc_retry;
 		}
+	}
+	if (right && left == right && !new_fl2) {
+		new_fl2 = locks_alloc_lock_nowait();
+		if (unlikely(!new_fl2))
+			goto alloc_retry;
+	}
+	if (!added) {
 		locks_copy_lock(new_fl, request);
 		locks_move_blocks(new_fl, request);
 		locks_insert_lock_ctx(&new_fl->c, &fl->c.flc_list);
@@ -1429,16 +1464,47 @@ retry:
 	trace_posix_lock_inode(inode, request, error);
 	spin_unlock(&ctx->flc_lock);
 	percpu_up_read(&file_rwsem);
+out_unlocked:
 	/*
 	 * Free any unused locks.
 	 */
+	unlocked_ofd = (orig_request->c.flc_flags & FL_OFDLCK) &&
+		       lock_is_unlock(orig_request) && !error &&
+		       (added || left || right || !list_empty(&dispose));
+
 	if (new_fl)
 		locks_free_lock(new_fl);
 	if (new_fl2)
 		locks_free_lock(new_fl2);
 	locks_dispose_list(&dispose);
+	if (unlocked_ofd)
+		macho_vnode_notify_inode(inode, MACHO_VNODE_NOTE_FUNLOCK);
 
 	return error;
+
+alloc_retry:
+	need_fl = !added && !lock_is_unlock(orig_request) && !new_fl;
+	need_fl2 = right && left == right && !new_fl2;
+	WARN_ON_ONCE(request != orig_request || !list_empty(&dispose));
+	spin_unlock(&ctx->flc_lock);
+	percpu_up_read(&file_rwsem);
+	if (need_fl) {
+		new_fl = locks_alloc_lock();
+		if (!new_fl) {
+			error = -ENOLCK;
+			trace_posix_lock_inode(inode, orig_request, error);
+			goto out_unlocked;
+		}
+	}
+	if (need_fl2) {
+		new_fl2 = locks_alloc_lock();
+		if (!new_fl2) {
+			error = -ENOLCK;
+			trace_posix_lock_inode(inode, orig_request, error);
+			goto out_unlocked;
+		}
+	}
+	goto retry;
 }
 
 /**
@@ -2565,13 +2631,24 @@ check_fmode_for_setlk(struct file_lock *fl)
 int fcntl_setlk(unsigned int fd, struct file *filp, unsigned int cmd,
 		struct flock *flock)
 {
-	struct file_lock *file_lock = locks_alloc_lock();
+	struct files_struct *files = current->files;
+	bool shared_files = unlikely(atomic_read(&files->count) > 1);
+	bool on_stack = (cmd == F_SETLK || cmd == F_OFD_SETLK) &&
+			!filp->f_op->lock;
+	struct file_lock stack_fl;
+	struct file_lock *file_lock;
 	struct inode *inode = file_inode(filp);
 	struct file *f;
 	int error;
 
-	if (file_lock == NULL)
-		return -ENOLCK;
+	if (likely(on_stack)) {
+		file_lock = &stack_fl;
+		locks_init_lock(file_lock);
+	} else {
+		file_lock = locks_alloc_lock();
+		if (file_lock == NULL)
+			return -ENOLCK;
+	}
 
 	error = flock_to_posix_lock(filp, file_lock, flock);
 	if (error)
@@ -2614,11 +2691,13 @@ int fcntl_setlk(unsigned int fd, struct file *filp, unsigned int cmd,
 	 * Detect close/fcntl races and recover by zapping all POSIX locks
 	 * associated with this file and our files_struct, just like on
 	 * filp_flush(). There is no need to do that when we're
-	 * unlocking though, or for OFD locks.
+	 * unlocking, for OFD locks, or when current->files was unshared
+	 * (files->count == 1) on entry so no sibling CLONE_FILES thread could
+	 * concurrently close(fd) (even if such a sibling later exited).
 	 */
 	if (!error && file_lock->c.flc_type != F_UNLCK &&
-	    !(file_lock->c.flc_flags & FL_OFDLCK)) {
-		struct files_struct *files = current->files;
+	    !(file_lock->c.flc_flags & FL_OFDLCK) &&
+	    unlikely(shared_files || atomic_read(&files->count) > 1)) {
 		/*
 		 * We need that spin_lock here - it prevents reordering between
 		 * update of i_flctx->flc_posix and check for it done in
@@ -2634,7 +2713,10 @@ int fcntl_setlk(unsigned int fd, struct file *filp, unsigned int cmd,
 	}
 out:
 	trace_fcntl_setlk(inode, file_lock, error);
-	locks_free_lock(file_lock);
+	if (likely(on_stack))
+		locks_release_private(file_lock);
+	else
+		locks_free_lock(file_lock);
 	return error;
 }
 

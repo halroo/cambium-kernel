@@ -49,6 +49,9 @@ struct shmem_inode_info {
 	struct list_head        xattrs;		/* list of xattrs */
 	pgoff_t			fallocend;	/* highest fallocate endindex */
 	unsigned int		fsflags;	/* for FS_IOC_[SG]ETFLAGS */
+#ifdef CONFIG_BINFMT_MACHO
+	int			darwin_shm_state;
+#endif
 	atomic_t		stop_eviction;	/* hold when working on inode */
 #ifdef CONFIG_TMPFS_QUOTA
 	struct dquot __rcu	*i_dquot[MAXQUOTAS];
@@ -95,12 +98,50 @@ static inline struct shmem_inode_info *SHMEM_I(struct inode *inode)
 	return container_of(inode, struct shmem_inode_info, vfs_inode);
 }
 
+enum shmem_darwin_state {
+	SHMEM_DARWIN_UNALLOCATED,
+	SHMEM_DARWIN_ALLOCATING,
+	SHMEM_DARWIN_ALLOCATED,
+};
+
+static inline enum shmem_darwin_state shmem_darwin_state(struct inode *inode)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	/* Pairs with the size publication on successful allocation. */
+	return smp_load_acquire(&SHMEM_I(inode)->darwin_shm_state);
+#else
+	return SHMEM_DARWIN_UNALLOCATED;
+#endif
+}
+
+static inline bool shmem_darwin_begin_allocate(struct inode *inode)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	return cmpxchg(&SHMEM_I(inode)->darwin_shm_state, SHMEM_DARWIN_UNALLOCATED,
+		       SHMEM_DARWIN_ALLOCATING) == SHMEM_DARWIN_UNALLOCATED;
+#else
+	return false;
+#endif
+}
+
+static inline void shmem_darwin_finish_allocate(struct inode *inode, bool allocated)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	/* Publish the new i_size before allowing mappings. */
+	smp_store_release(&SHMEM_I(inode)->darwin_shm_state,
+			  allocated ? SHMEM_DARWIN_ALLOCATED : SHMEM_DARWIN_UNALLOCATED);
+#endif
+}
+
 /*
  * Functions in mm/shmem.c called directly from elsewhere:
  */
 extern const struct fs_parameter_spec shmem_fs_parameters[];
 extern void shmem_init(void);
 extern int shmem_init_fs_context(struct fs_context *fc);
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_TMPFS)
+struct vfsmount *shmem_darwin_mount(struct user_namespace *user_ns);
+#endif
 struct file *shmem_file_setup(const char *name, loff_t size, vma_flags_t flags);
 struct file *shmem_kernel_file_setup(const char *name, loff_t size, vma_flags_t vma_flags);
 extern struct file *shmem_file_setup_with_mnt(struct vfsmount *mnt,

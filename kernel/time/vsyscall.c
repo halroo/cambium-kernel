@@ -8,6 +8,7 @@
  */
 
 #include <linux/hrtimer.h>
+#include <linux/darwin.h>
 #include <linux/timekeeper_internal.h>
 #include <vdso/datapage.h>
 #include <vdso/helpers.h>
@@ -122,6 +123,7 @@ void update_vsyscall(struct timekeeper *tk)
 	__arch_update_vdso_clock(&vc[CS_RAW]);
 
 	vdso_write_end(vdata);
+	darwin_update_commpage_time(tk);
 
 	__arch_sync_vdso_time_data(vdata);
 }

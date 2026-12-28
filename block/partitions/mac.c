@@ -8,6 +8,7 @@
  */
 
 #include <linux/ctype.h>
+#include <linux/string.h>
 #include "check.h"
 #include "mac.h"
 
@@ -30,6 +31,20 @@ static inline void mac_fix_string(char *stg, int len)
 }
 #endif
 
+#ifdef CONFIG_BINFMT_MACHO
+static void mac_copy_trimmed(char *dst, size_t dst_size,
+			     const char *src, size_t src_max)
+{
+	size_t len = strnlen(src, src_max);
+
+	while (len > 0 && src[len - 1] == ' ')
+		len--;
+	len = min(len, dst_size - 1);
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+}
+#endif
+
 int mac_partition(struct parsed_partitions *state)
 {
 	Sector sect;
@@ -48,10 +63,19 @@ int mac_partition(struct parsed_partitions *state)
 	if (!md)
 		return -1;
 	if (be16_to_cpu(md->signature) != MAC_DRIVER_MAGIC) {
+#ifdef CONFIG_BINFMT_MACHO
+		if (md->signature != 0) {
+			put_dev_sector(sect);
+			return 0;
+		}
+		secsize = queue_logical_block_size(state->disk->queue);
+#else
 		put_dev_sector(sect);
 		return 0;
+#endif
+	} else {
+		secsize = be16_to_cpu(md->block_size);
 	}
-	secsize = be16_to_cpu(md->block_size);
 	put_dev_sector(sect);
 
 	/*
@@ -78,7 +102,7 @@ int mac_partition(struct parsed_partitions *state)
 		return 0;		/* not a MacOS disk */
 	}
 	blocks_in_map = be32_to_cpu(part->map_count);
-	if (blocks_in_map < 0 || blocks_in_map >= DISK_MAX_PARTS) {
+	if (blocks_in_map <= 0 || blocks_in_map >= DISK_MAX_PARTS) {
 		put_dev_sector(sect);
 		return 0;
 	}
@@ -86,6 +110,9 @@ int mac_partition(struct parsed_partitions *state)
 	if (blocks_in_map >= state->limit)
 		blocks_in_map = state->limit - 1;
 
+#ifdef CONFIG_BINFMT_MACHO
+	WRITE_ONCE(state->disk->macho_apm, true);
+#endif
 	seq_buf_puts(&state->pp_buf, " [mac]");
 	for (slot = 1; slot <= blocks_in_map; ++slot) {
 		int pos = slot * secsize;
@@ -102,6 +129,19 @@ int mac_partition(struct parsed_partitions *state)
 
 		if (!strncasecmp(part->type, "Linux_RAID", 10))
 			state->parts[slot].flags = ADDPART_FLAG_RAID;
+#ifdef CONFIG_BINFMT_MACHO
+		{
+			struct partition_meta_info *info = &state->parts[slot].info;
+
+			mac_copy_trimmed((char *)info->volname,
+					 sizeof(info->volname),
+					 part->name, sizeof(part->name));
+			mac_copy_trimmed(info->type_uuid,
+					 sizeof(info->type_uuid),
+					 part->type, sizeof(part->type));
+			state->parts[slot].has_info = true;
+		}
+#endif
 #ifdef CONFIG_PPC_PMAC
 		/*
 		 * If this is the first bootable partition, tell the

@@ -9,6 +9,7 @@
 #include <linux/pagemap.h>
 #include <linux/iomap.h>
 #include <linux/task_io_accounting_ops.h>
+#include <linux/darwin.h>
 #include <linux/fserror.h>
 #include <linux/init.h>
 #include "internal.h"
@@ -379,11 +380,13 @@ static ssize_t iomap_dio_bio_iter_one(struct iomap_iter *iter,
 			fs_bio_integrity_alloc(bio);
 	}
 
-	if (dio->flags & IOMAP_DIO_WRITE)
+	if (dio->flags & IOMAP_DIO_WRITE) {
 		task_io_account_write(ret);
-	else if ((dio->flags & IOMAP_DIO_USER_BACKED) &&
-		 !(dio->flags & IOMAP_DIO_BOUNCE))
+		darwin_coalition_account_write(iter->inode, ret, false);
+	} else if ((dio->flags & IOMAP_DIO_USER_BACKED) &&
+		   !(dio->flags & IOMAP_DIO_BOUNCE)) {
 		bio_set_pages_dirty(bio);
+	}
 
 	/*
 	 * We can only poll for single bio I/Os.

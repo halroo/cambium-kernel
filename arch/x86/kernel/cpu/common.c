@@ -434,8 +434,13 @@ static int cpu_finalize_pre_userspace(void)
 }
 late_initcall(cpu_finalize_pre_userspace);
 
-/* These bits should not change their value after CPU init is finished. */
-static const unsigned long cr4_pinned_mask = X86_CR4_SMEP | X86_CR4_SMAP | X86_CR4_UMIP |
+/*
+ * These bits should not change their value after CPU init is finished.
+ * Darwin address spaces run with UMIP clear because their ABI executes SIDT
+ * in user mode (see cr4_update_umip_mm()), so UMIP is switched per mm there.
+ */
+static const unsigned long cr4_pinned_mask = X86_CR4_SMEP | X86_CR4_SMAP |
+					     (IS_ENABLED(CONFIG_BINFMT_MACHO) ? 0 : X86_CR4_UMIP) |
 					     X86_CR4_FSGSBASE | X86_CR4_CET;
 
 /*

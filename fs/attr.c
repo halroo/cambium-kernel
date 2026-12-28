@@ -16,6 +16,8 @@
 #include <linux/fcntl.h>
 #include <linux/filelock.h>
 #include <linux/security.h>
+#include <linux/magic.h>
+#include <linux/darwin.h>
 
 /**
  * setattr_should_drop_sgid - determine whether the setgid bit needs to be
@@ -215,11 +217,18 @@ int setattr_prepare(struct mnt_idmap *idmap, struct dentry *dentry,
 			attr->ia_mode &= ~S_ISGID;
 	}
 
-	/* Check for setting the inode time. */
-	if (ia_valid & (ATTR_MTIME_SET | ATTR_ATIME_SET | ATTR_TIMES_SET)) {
-		if (!inode_owner_or_capable(idmap, inode))
-			return -EPERM;
+	/* Darwin may authorize supplied timestamps as a current-time update. */
+	if (ia_valid & (ATTR_MTIME_SET | ATTR_ATIME_SET | ATTR_TIMES_SET | ATTR_BTIME)) {
+		bool macho_times = ia_valid & ATTR_MACHO_TIMES;
+
+		if (!(macho_times && (ia_valid & ATTR_TOUCH)) &&
+		    !inode_owner_or_capable(idmap, inode))
+			return macho_times ? -EACCES : -EPERM;
 	}
+
+	/* Darwin vnode authorization reports EACCES for changing flags. */
+	if ((ia_valid & ATTR_MACHO_FLAGS) && !inode_owner_or_capable(idmap, inode))
+		return -EACCES;
 
 kill_priv:
 	/* User has permission for the change */
@@ -374,7 +383,8 @@ int may_setattr(struct mnt_idmap *idmap, struct inode *inode,
 {
 	int error;
 
-	if (ia_valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_TIMES_SET)) {
+	if (ia_valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_TIMES_SET |
+			ATTR_MACHO_FLAGS | ATTR_BTIME)) {
 		if (IS_IMMUTABLE(inode) || IS_APPEND(inode))
 			return -EPERM;
 	}
@@ -435,6 +445,15 @@ int notify_change(struct mnt_idmap *idmap, struct dentry *dentry,
 
 	WARN_ON_ONCE(!inode_is_locked(inode));
 
+	if (ia_valid & ATTR_BTIME) {
+		/* Reject an unsupported combined operation before changing any inode state. */
+		if (!(inode->i_sb->s_iflags & SB_I_SETTABLE_BTIME))
+			return -EOPNOTSUPP;
+		if (attr->ia_btime.tv_nsec < 0 || attr->ia_btime.tv_nsec >= NSEC_PER_SEC)
+			return -EINVAL;
+		attr->ia_btime = timestamp_truncate(attr->ia_btime, inode);
+	}
+
 	error = may_setattr(idmap, inode, ia_valid);
 	if (error)
 		return error;
@@ -454,7 +473,11 @@ int notify_change(struct mnt_idmap *idmap, struct dentry *dentry,
 		 * (3) To even do this in the first place one would have to use
 		 *     specific file descriptors and quite some effort.
 		 */
-		if (S_ISLNK(inode->i_mode))
+		if (S_ISLNK(inode->i_mode) &&
+		    (!IS_ENABLED(CONFIG_BINFMT_MACHO) ||
+		     !(ia_valid & ATTR_MACHO_SYMLINK_MODE) ||
+		     (inode->i_sb->s_magic != TMPFS_MAGIC &&
+		      !(inode->i_sb->s_iflags & SB_I_MACHO_BSD_FLAGS))))
 			return -EOPNOTSUPP;
 
 		/* Flag setting protected by i_rwsem */
@@ -556,6 +579,10 @@ int notify_change(struct mnt_idmap *idmap, struct dentry *dentry,
 		error = inode->i_op->setattr(idmap, dentry, attr);
 	else
 		error = simple_setattr(idmap, dentry, attr);
+
+	if (ia_valid & (ATTR_SIZE | ATTR_MTIME | ATTR_CTIME | ATTR_MODE |
+			ATTR_UID | ATTR_GID))
+		darwin_inode_cs_invalidate(inode);
 
 	if (!error) {
 		fsnotify_change(dentry, ia_valid);

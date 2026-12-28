@@ -9,6 +9,7 @@
 #include <linux/prctl.h>
 #include <linux/slab.h>
 #include <linux/sched.h>
+#include <linux/darwin.h>
 #include <linux/sched/idle.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/task.h>
@@ -164,6 +165,7 @@ __visible void ret_from_fork(struct task_struct *prev, struct pt_regs *regs,
 		regs->ax = 0;
 	}
 
+	darwin_x86_ret_from_fork(regs);
 	syscall_exit_to_user_mode(regs);
 }
 
@@ -245,6 +247,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	if (sp)
 		childregs->sp = sp;
 
+	darwin_x86_copy_thread_regs(p, childregs, args);
+
 	if (unlikely(args->fn)) {
 		/*
 		 * A user space thread, but it doesn't return to
@@ -269,6 +273,8 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	if (!ret && unlikely(test_tsk_thread_flag(current, TIF_IO_BITMAP)))
 		io_bitmap_share(p);
 
+	if (!ret)
+		ret = darwin_x86_copy_thread_fork(p, clone_flags, args);
 	return ret;
 }
 
@@ -288,6 +294,7 @@ void flush_thread(void)
 	flush_ptrace_hw_breakpoint(tsk);
 	memset(tsk->thread.tls_array, 0, sizeof(tsk->thread.tls_array));
 
+	darwin_x86_flush_thread(tsk);
 	fpu_flush_thread();
 	pkru_flush_thread();
 }

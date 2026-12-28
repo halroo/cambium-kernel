@@ -1302,6 +1302,35 @@ out:
 	return ret;
 }
 
+int inet_kernel_del_ifa(struct net *net, struct net_device *dev,
+			__be32 local_addr)
+{
+	struct in_ifaddr __rcu **ifap;
+	struct in_device *in_dev;
+	struct in_ifaddr *ifa;
+	int ret = -EADDRNOTAVAIL;
+
+	if (!ns_capable(net->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+
+	rtnl_net_lock(net);
+	in_dev = __in_dev_get_rtnl_net(dev);
+	if (in_dev) {
+		for (ifap = &in_dev->ifa_list;
+		     (ifa = rtnl_net_dereference(net, *ifap)) != NULL;
+		     ifap = &ifa->ifa_next) {
+			if (!local_addr || ifa->ifa_local == local_addr) {
+				inet_del_ifa(in_dev, ifap, 1);
+				ret = 0;
+				break;
+			}
+		}
+	}
+	rtnl_net_unlock(net);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(inet_kernel_del_ifa);
+
 int inet_gifconf(struct net_device *dev, char __user *buf, int len, int size)
 {
 	struct in_device *in_dev = __in_dev_get_rtnl_net(dev);

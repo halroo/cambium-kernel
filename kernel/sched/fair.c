@@ -57,6 +57,8 @@
 
 #include <uapi/linux/sched/types.h>
 
+#include <linux/darwin.h>
+
 #include "sched.h"
 #include "stats.h"
 #include "autogroup.h"
@@ -1421,6 +1423,7 @@ static s64 update_se(struct rq *rq, struct sched_entity *se)
 		 */
 		running->se.exec_start = now;
 		running->se.sum_exec_runtime += delta_exec;
+		darwin_cpu_monitor_account(running);
 
 		trace_sched_stat_runtime(running, delta_exec);
 		account_group_exec_runtime(running, delta_exec);
@@ -10212,6 +10215,10 @@ static void wakeup_preempt_fair(struct rq *rq, struct task_struct *p, int wake_f
 	 * If @p has a shorter slice than current and @p is eligible, override
 	 * current's slice protection in order to allow preemption.
 	 */
+	if (unlikely(darwin_sched_preempt_time_constraint(p, donor))) {
+		preempt_action = PREEMPT_WAKEUP_SHORT;
+		goto pick;
+	}
 	if (sched_feat(PREEMPT_SHORT) && (pse->slice < se->slice)) {
 		preempt_action = PREEMPT_WAKEUP_SHORT;
 		goto pick;
@@ -10275,6 +10282,10 @@ preempt:
 	if (preempt_action == PREEMPT_WAKEUP_SHORT)
 		set_short_buddy(cfs_rq, pse);
 
+	if (unlikely(darwin_sched_preempt_time_constraint(p, donor))) {
+		resched_curr(rq);
+		return;
+	}
 	resched_curr_lazy(rq);
 }
 
@@ -15518,6 +15529,14 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
 	detach_task_cfs_rq(p);
 }
 
+#ifdef CONFIG_BINFMT_MACHO
+static void switching_to_fair(struct rq *rq, struct task_struct *p)
+{
+	/* A native scheduler may have changed policy or nice while running it. */
+	darwin_sched_switching_to_fair(p);
+}
+#endif
+
 static void switched_to_fair(struct rq *rq, struct task_struct *p)
 {
 	WARN_ON_ONCE(p->se.sched_delayed);
@@ -15897,6 +15916,9 @@ DEFINE_SCHED_CLASS(fair) = {
 	.prio_changed		= prio_changed_fair,
 	.switching_from		= switching_from_fair,
 	.switched_from		= switched_from_fair,
+#ifdef CONFIG_BINFMT_MACHO
+	.switching_to		= switching_to_fair,
+#endif
 	.switched_to		= switched_to_fair,
 
 	.get_rr_interval	= get_rr_interval_fair,

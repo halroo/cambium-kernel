@@ -73,6 +73,13 @@ acpi_status acpi_hw_extended_sleep(u8 sleep_state)
 
 	ACPI_FUNCTION_TRACE(hw_extended_sleep);
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		ACPI_WARNING((AE_INFO,
+			      "baremetal-hw-guard: blocked acpi_hw_extended_sleep(S%u)",
+			      sleep_state));
+		return_ACPI_STATUS(AE_SUPPORT);
+	}
+
 	/* Extended sleep registers must be valid */
 
 	if (!acpi_gbl_FADT.sleep_control.address ||

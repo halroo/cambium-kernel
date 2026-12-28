@@ -93,6 +93,7 @@ struct dummy_ep {
 	unsigned			already_seen:1;
 	unsigned			setup_stage:1;
 	unsigned			stream_en:1;
+	u8				iso_uframes_used;
 };
 
 struct dummy_request {
@@ -150,36 +151,30 @@ static const struct {
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep2out-bulk",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
-/*
 	EP_INFO("ep3in-iso",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep4out-iso",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
-*/
 	EP_INFO("ep5in-int",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep6in-bulk",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep7out-bulk",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
-/*
 	EP_INFO("ep8in-iso",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep9out-iso",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
-*/
 	EP_INFO("ep10in-int",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep11in-bulk",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep12out-bulk",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_BULK, USB_EP_CAPS_DIR_OUT)),
-/*
 	EP_INFO("ep13in-iso",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_IN)),
 	EP_INFO("ep14out-iso",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_ISO, USB_EP_CAPS_DIR_OUT)),
-*/
 	EP_INFO("ep15in-int",
 		USB_EP_CAPS(USB_EP_CAPS_TYPE_INT, USB_EP_CAPS_DIR_IN)),
 
@@ -231,6 +226,7 @@ struct urbp {
 	struct list_head	urbp_list;
 	struct sg_mapping_iter	miter;
 	u32			miter_started;
+	u32			iso_idx;
 };
 
 
@@ -1301,6 +1297,7 @@ static int dummy_urb_enqueue(
 		return -ENOMEM;
 	urbp->urb = urb;
 	urbp->miter_started = 0;
+	urbp->iso_idx = 0;
 
 	dum_hcd = hcd_to_dummy_hcd(hcd);
 	spin_lock_irqsave(&dum_hcd->dum->lock, flags);
@@ -1427,6 +1424,84 @@ static int dummy_perform_transfer(struct urb *urb, struct dummy_request *req,
 
 	sg_miter_stop(miter);
 	return trans;
+}
+
+/* caller must own dum->lock */
+static int transfer_isoc(struct dummy_hcd *dum_hcd, struct urbp *urbp,
+		struct dummy_ep *ep, int *status)
+{
+	struct dummy *dum = dum_hcd->dum;
+	struct urb *urb = urbp->urb;
+	int to_host = usb_urb_dir_in(urb);
+	unsigned int max_uframes = (dum->gadget.speed >= USB_SPEED_HIGH) ? 8U : 1U;
+	int bw_charged = 0;
+
+	if (urb->number_of_packets <= 0 || !urb->transfer_buffer) {
+		*status = -EINVAL;
+		return 0;
+	}
+
+	while (urbp->iso_idx < (u32)urb->number_of_packets &&
+	       ep->iso_uframes_used < max_uframes) {
+		struct usb_iso_packet_descriptor *desc =
+			&urb->iso_frame_desc[urbp->iso_idx];
+		struct dummy_request *req;
+		unsigned int host_len, dev_len, len;
+		void *ubuf, *rbuf;
+
+		if (unlikely(urb->unlinked || !ep->desc)) {
+			*status = urb->unlinked ?: -ESHUTDOWN;
+			return bw_charged;
+		}
+
+		ep->iso_uframes_used++;
+
+		if (list_empty(&ep->queue)) {
+			desc->actual_length = 0;
+			desc->status = 0;
+			urbp->iso_idx++;
+			bw_charged += 64;
+			continue;
+		}
+
+		req = list_first_entry(&ep->queue, struct dummy_request, queue);
+		host_len = desc->length;
+		dev_len = req->req.length - req->req.actual;
+		len = min(host_len, dev_len);
+
+		ubuf = (u8 *)urb->transfer_buffer + desc->offset;
+		rbuf = (u8 *)req->req.buf + req->req.actual;
+		if (len) {
+			if (to_host)
+				memcpy(ubuf, rbuf, len);
+			else
+				memcpy(rbuf, ubuf, len);
+		}
+
+		ep->last_io = jiffies;
+		desc->actual_length = len;
+		if (to_host && dev_len > host_len) {
+			desc->status = -EOVERFLOW;
+			urb->error_count++;
+		} else {
+			desc->status = 0;
+		}
+
+		urb->actual_length += len;
+		req->req.actual += len;
+		bw_charged += max_t(int, (int)len, 64);
+		urbp->iso_idx++;
+
+		/* Each ISO microframe completes one gadget usb_request. */
+		req->req.status = (!to_host && host_len > dev_len) ?
+				  -EOVERFLOW : 0;
+		list_del_init(&req->queue);
+		dummy_giveback(dum, &ep->ep, req);
+	}
+
+	if (urbp->iso_idx >= (u32)urb->number_of_packets)
+		*status = 0;
+	return bw_charged;
 }
 
 /* transfer up to a frame's worth; caller must own lock */
@@ -1863,6 +1938,7 @@ static enum hrtimer_restart dummy_timer(struct hrtimer *t)
 		if (!ep_info[i].name)
 			break;
 		dum->ep[i].already_seen = 0;
+		dum->ep[i].iso_uframes_used = 0;
 	}
 
 restart:
@@ -1981,17 +2057,8 @@ restart:
 		limit = total;
 		switch (usb_pipetype(urb->pipe)) {
 		case PIPE_ISOCHRONOUS:
-			/*
-			 * We don't support isochronous.  But if we did,
-			 * here are some of the issues we'd have to face:
-			 *
-			 * Is it urb->interval since the last xfer?
-			 * Use urb->iso_frame_desc[i].
-			 * Complete whether or not ep has requests queued.
-			 * Report random errors, to debug drivers.
-			 */
-			limit = max(limit, periodic_bytes(dum, ep));
-			status = -EINVAL;	/* fail all xfers */
+			ep->last_io = jiffies;
+			total -= transfer_isoc(dum_hcd, urbp, ep, &status);
 			break;
 
 		case PIPE_INTERRUPT:
@@ -2826,7 +2893,10 @@ static int __init dummy_hcd_init(void)
 	if (!mod_data.is_high_speed && mod_data.is_super_speed)
 		return -EINVAL;
 
-	if (mod_data.num < 1 || mod_data.num > MAX_NUM_UDC) {
+	if (!mod_data.num)
+		return 0;
+
+	if (mod_data.num > MAX_NUM_UDC) {
 		pr_err("Number of emulated UDC must be in range of 1...%d\n",
 				MAX_NUM_UDC);
 		return -EINVAL;

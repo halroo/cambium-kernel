@@ -11,6 +11,7 @@
  *		to allow signals to be sent reliably.
  */
 
+#include <linux/darwin.h>
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/init.h>
@@ -100,6 +101,9 @@ static bool sig_task_ignored(struct task_struct *t, int sig, bool force)
 		     (handler == SIG_KTHREAD_KERNEL) && !force))
 		return true;
 
+	if (handler == SIG_DFL && darwin_sig_default_ignore(t, sig))
+		return true;
+
 	return sig_handler_ignored(handler, sig);
 }
 
@@ -140,6 +144,8 @@ static inline bool has_pending_signals(sigset_t *signal, sigset_t *blocked)
 
 static bool recalc_sigpending_tsk(struct task_struct *t)
 {
+	if (darwin_recalc_sigpending_tsk(t))
+		return true;
 	if ((t->jobctl & (JOBCTL_PENDING_MASK | JOBCTL_TRAP_FREEZE)) ||
 	    PENDING(&t->pending, &t->blocked) ||
 	    PENDING(&t->signal->shared_pending, &t->blocked) ||
@@ -789,7 +795,7 @@ static inline bool si_fromuser(const struct kernel_siginfo *info)
 static bool kill_ok_by_cred(struct task_struct *t)
 {
 	const struct cred *cred = current_cred();
-	const struct cred *tcred = __task_cred(t);
+	const struct cred *tcred = darwin_task_cred_rcu(t);
 
 	return uid_eq(cred->euid, tcred->suid) ||
 	       uid_eq(cred->euid, tcred->uid) ||
@@ -874,7 +880,7 @@ static void ptrace_trap_notify(struct task_struct *t)
  * Returns true if the signal should be actually delivered, otherwise
  * it should be dropped.
  */
-static bool prepare_signal(int sig, struct task_struct *p, bool force)
+bool prepare_signal(int sig, struct task_struct *p, bool force)
 {
 	struct signal_struct *signal = p->signal;
 	struct task_struct *t;
@@ -897,6 +903,7 @@ static bool prepare_signal(int sig, struct task_struct *p, bool force)
 			flush_sigqueue_mask(p, &flush, &t->pending);
 	} else if (sig == SIGCONT) {
 		unsigned int why;
+		darwin_signal_clear_spawn_stop(signal);
 		/*
 		 * Remove all stop signals from all queues, wake all threads.
 		 */
@@ -1006,7 +1013,8 @@ static void complete_signal(int sig, struct task_struct *p, enum pid_type type)
 	 * Found a killable thread.  If the signal will be fatal,
 	 * then start taking the whole group down immediately.
 	 */
-	if (sig_fatal(p, sig) && !sigismember(&t->real_blocked, sig) &&
+	if (sig_fatal(p, sig) && !darwin_sig_default_ignore(p, sig) &&
+	    !sigismember(&t->real_blocked, sig) &&
 	    (sig == SIGKILL || !p->ptrace)) {
 		/*
 		 * This signal will be fatal to the whole group.
@@ -1073,6 +1081,7 @@ static int __send_signal_locked(int sig, struct kernel_siginfo *info,
 	if (!task_can_queue_signal(t, type))
 		goto ret;
 
+	darwin_signal_watch_notify(t, sig, type, true);
 	if (!prepare_signal(sig, t, force))
 		goto ret;
 
@@ -1528,7 +1537,7 @@ static int kill_proc_info(int sig, struct kernel_siginfo *info, pid_t pid)
 static inline bool kill_as_cred_perm(const struct cred *cred,
 				     struct task_struct *target)
 {
-	const struct cred *pcred = __task_cred(target);
+	const struct cred *pcred = darwin_task_cred_rcu(target);
 
 	return uid_eq(cred->euid, pcred->suid) ||
 	       uid_eq(cred->euid, pcred->uid) ||
@@ -2062,6 +2071,8 @@ void posixtimer_send_sigqueue(struct k_itimer *tmr)
 	if (!task_can_queue_signal(t, tmr->it_pid_type))
 		goto unlock;
 
+	darwin_signal_watch_notify(t, sig, tmr->it_pid_type, false);
+
 	/*
 	 * Update @tmr::sigqueue_seq for posix timer signals with sighand
 	 * locked to prevent a race against dequeue_signal().
@@ -2256,6 +2267,7 @@ bool do_notify_parent(struct task_struct *tsk, int sig)
 
 	/* ptraced, or group-leader without sub-threads */
 	do_notify_pidfd(tsk);
+	darwin_notify_parent_exit(tsk);
 
 	if (sig != SIGCHLD) {
 		/*
@@ -2283,7 +2295,7 @@ bool do_notify_parent(struct task_struct *tsk, int sig)
 	rcu_read_lock();
 	info.si_pid = task_pid_nr_ns(tsk, task_active_pid_ns(tsk->parent));
 	info.si_uid = from_kuid_munged(task_cred_xxx(tsk->parent, user_ns),
-				       task_uid(tsk));
+				       darwin_task_cred_rcu(tsk)->uid);
 	rcu_read_unlock();
 
 	task_cputime(tsk, &utime, &stime);
@@ -2324,7 +2336,7 @@ bool do_notify_parent(struct task_struct *tsk, int sig)
 		if (psig->action[SIGCHLD-1].sa.sa_handler == SIG_IGN)
 			sig = 0;
 	}
-	if (!tsk->ptrace && tsk->signal->autoreap) {
+	if (!tsk->ptrace && READ_ONCE(tsk->signal->autoreap)) {
 		autoreap = true;
 		sig = 0;
 	}
@@ -2377,7 +2389,8 @@ static void do_notify_parent_cldstop(struct task_struct *tsk,
 	 */
 	rcu_read_lock();
 	info.si_pid = task_pid_nr_ns(tsk, task_active_pid_ns(parent));
-	info.si_uid = from_kuid_munged(task_cred_xxx(parent, user_ns), task_uid(tsk));
+	info.si_uid = from_kuid_munged(task_cred_xxx(parent, user_ns),
+				       darwin_task_cred_rcu(tsk)->uid);
 	rcu_read_unlock();
 
 	task_cputime(tsk, &utime, &stime);
@@ -2683,7 +2696,7 @@ static bool do_signal_stop(int signr)
 		}
 	}
 
-	if (likely(!current->ptrace)) {
+	if (likely(!current->ptrace || (current->ptrace & PT_MACHO))) {
 		int notify = 0;
 
 		/*
@@ -2939,6 +2952,8 @@ relock:
 	for (;;) {
 		struct k_sigaction *ka;
 		enum pid_type type;
+		u64 macho_epoch = 0;
+		bool macho_synthetic = false;
 
 		/* Has this task already been marked for death? */
 		if ((signal->flags & SIGNAL_GROUP_EXIT) ||
@@ -2988,13 +3003,17 @@ relock:
 		 */
 		type = PIDTYPE_PID;
 		signr = dequeue_synchronous_signal(&ksig->info);
+		macho_synthetic = darwin_get_signal_synthetic(ksig, &signr, &macho_epoch);
 		if (!signr)
 			signr = dequeue_signal(&current->blocked, &ksig->info, &type);
-
 		if (!signr)
 			break; /* will return 0 */
 
-		if (unlikely(current->ptrace) && (signr != SIGKILL) &&
+		if (darwin_get_signal_ptrace(ksig, &signr, type, macho_epoch, macho_synthetic))
+			continue;
+		if (unlikely(current->ptrace) &&
+		    (!(current->ptrace & PT_MACHO) || (current->ptrace & PT_MACHO_BSD)) &&
+		    signr != SIGKILL &&
 		    !(sighand->action[signr -1].sa.sa_flags & SA_IMMUTABLE)) {
 			signr = ptrace_signal(signr, &ksig->info, type);
 			if (!signr)
@@ -3021,7 +3040,8 @@ relock:
 		/*
 		 * Now we are doing the default action for this signal.
 		 */
-		if (sig_kernel_ignore(signr)) /* Default is nothing. */
+		if (sig_kernel_ignore(signr) ||
+		    darwin_sig_default_ignore(current, signr)) /* Default is nothing. */
 			continue;
 
 		/*
@@ -4903,7 +4923,7 @@ SYSCALL_DEFINE0(pause)
 
 #endif
 
-static int sigsuspend(sigset_t *set)
+int sigsuspend(sigset_t *set)
 {
 	current->saved_sigmask = current->blocked;
 	set_current_blocked(set);

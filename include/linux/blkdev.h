@@ -68,6 +68,11 @@ extern const struct class block_class;
 struct partition_meta_info {
 	char uuid[PARTITION_META_INFO_UUIDLTH];
 	u8 volname[PARTITION_META_INFO_VOLNAMELTH];
+#ifdef CONFIG_BINFMT_MACHO
+	char type_uuid[PARTITION_META_INFO_UUIDLTH];
+	char part_uuid[PARTITION_META_INFO_UUIDLTH];
+	u64 gpt_attrs;
+#endif
 };
 
 /**
@@ -178,6 +183,12 @@ struct gendisk {
 
 	struct mutex open_mutex;	/* open/close mutex */
 	unsigned open_partitions;	/* number of open partitions */
+#ifdef CONFIG_BINFMT_MACHO
+	bool macho_gpt;
+	bool macho_apm;
+	bool macho_written;
+	u8 macho_part_gen;
+#endif
 
 	struct backing_dev_info	*bdi;
 	struct kobject queue_kobj;	/* the queue/ directory */

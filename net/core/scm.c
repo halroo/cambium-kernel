@@ -27,6 +27,7 @@
 #include <linux/pidfs.h>
 #include <linux/nsproxy.h>
 #include <linux/slab.h>
+#include <linux/darwin.h>
 #include <linux/errqueue.h>
 #include <linux/io_uring.h>
 
@@ -112,7 +113,12 @@ static int scm_fp_copy(struct cmsghdr *cmsg, struct scm_fp_list **fplp)
 		int fd = fdp[i];
 		struct file *file;
 
-		if (fd < 0 || !(file = fget_raw(fd)))
+		if (fd < 0)
+			return -EBADF;
+		file = fget_darwin_allowed(fd, DARWIN_GUARD_SOCKET_IPC);
+		if (IS_ERR(file))
+			return PTR_ERR(file);
+		if (!file)
 			return -EBADF;
 		/* don't allow io_uring files */
 		if (io_is_uring_fops(file)) {
@@ -256,6 +262,10 @@ int put_cmsg(struct msghdr * msg, int level, int type, int len, void *data)
 {
 	int cmlen = CMSG_LEN(len);
 
+	if (IS_ENABLED(CONFIG_BINFMT_MACHO) && msg->msg_flags & MSG_CMSG_MACHO) {
+		msg->msg_flags |= MSG_CTRUNC;
+		return 0;
+	}
 	if (msg->msg_flags & MSG_CMSG_COMPAT)
 		return put_cmsg_compat(msg, level, type, len, data);
 
@@ -563,6 +573,17 @@ EXPORT_SYMBOL(scm_recv);
 void scm_recv_unix(struct socket *sock, struct msghdr *msg,
 		   struct scm_cookie *scm, int flags)
 {
+	if (IS_ENABLED(CONFIG_BINFMT_MACHO) && msg->msg_flags & MSG_CMSG_MACHO) {
+		struct scm_cookie *rights = msg->msg_control;
+
+		if (sock->sk->sk_scm_credentials || sock->sk->sk_scm_pidfd ||
+		    scm_has_secdata(sock->sk))
+			msg->msg_flags |= MSG_CTRUNC;
+		rights->fp = scm->fp;
+		scm->fp = NULL;
+		scm_destroy_cred(scm);
+		return;
+	}
 	if (!__scm_recv_common(sock->sk, msg, scm, flags))
 		return;
 

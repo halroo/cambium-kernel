@@ -21,6 +21,7 @@
 #include <linux/capability.h>
 #include <linux/cdev.h>
 #include <linux/fsnotify.h>
+#include <linux/darwin.h>
 #include <linux/sysctl.h>
 #include <linux/percpu_counter.h>
 #include <linux/percpu.h>
@@ -199,6 +200,10 @@ static int init_file(struct file *f, int flags, const struct cred *cred)
 	memset(&f->__f_path, 0, sizeof(f->f_path));
 	memset(&f->f_ra, 0, sizeof(f->f_ra));
 
+#ifdef CONFIG_BINFMT_MACHO
+	f->f_darwin_was_written = false;
+	f->f_darwin_fse_state = 0;
+#endif
 	f->f_flags	= flags;
 	f->f_mode	= OPEN_FMODE(flags);
 	/*
@@ -495,6 +500,10 @@ static void __fput(struct file *file)
 
 	might_sleep();
 
+#ifdef CONFIG_BINFMT_MACHO
+	if (unlikely(READ_ONCE(file->f_darwin_fse_state) == 2))
+		darwin_fsevents_file_close(file);
+#endif
 	fsnotify_close(file);
 	/*
 	 * The function eventpoll_release() should be the first called

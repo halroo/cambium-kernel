@@ -15,6 +15,7 @@
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/file.h>
+#include <linux/darwin.h>
 #include <linux/fdtable.h>
 #include <linux/bitops.h>
 #include <linux/spinlock.h>
@@ -100,14 +101,15 @@ unsigned int sysctl_nr_open_min = BITS_PER_LONG;
 unsigned int sysctl_nr_open_max =
 	__const_min(INT_MAX, ~(size_t)0/sizeof(void *)) & -BITS_PER_LONG;
 
-static void __free_fdtable(struct fdtable *fdt)
+void __free_fdtable(struct fdtable *fdt)
 {
+	darwin_fdtable_free(fdt);
 	kvfree(fdt->fd);
 	kvfree(fdt->open_fds);
 	kfree(fdt);
 }
 
-static void free_fdtable_rcu(struct rcu_head *rcu)
+void free_fdtable_rcu(struct rcu_head *rcu)
 {
 	__free_fdtable(container_of(rcu, struct fdtable, rcu));
 }
@@ -149,6 +151,7 @@ static void copy_fdtable(struct fdtable *nfdt, struct fdtable *ofdt)
 	memcpy(nfdt->fd, ofdt->fd, cpy);
 	memset((char *)nfdt->fd + cpy, 0, set);
 
+	darwin_fdtable_copy(nfdt, ofdt);
 	copy_fd_bitmaps(nfdt, ofdt, fdt_words(ofdt));
 }
 
@@ -216,6 +219,7 @@ static struct fdtable *alloc_fdtable(unsigned int slots_wanted)
 	if (!fdt)
 		goto out;
 	fdt->max_fds = nr;
+	darwin_fdtable_init(fdt);
 	data = kvmalloc_objs(struct file *, nr, GFP_KERNEL_ACCOUNT);
 	if (!data)
 		goto out_fdt;
@@ -253,10 +257,22 @@ static int expand_fdtable(struct files_struct *files, unsigned int nr)
 	__releases(files->file_lock)
 	__acquires(files->file_lock)
 {
-	struct fdtable *new_fdt, *cur_fdt;
+	struct fdtable *new_fdt, *cur_fdt = files_fdtable(files);
+	bool need_darwin = false;
 
+#ifdef CONFIG_BINFMT_MACHO
+	need_darwin = unlikely(READ_ONCE(cur_fdt->darwin) != NULL);
+#endif
 	spin_unlock(&files->file_lock);
 	new_fdt = alloc_fdtable(nr + 1);
+	if (!IS_ERR(new_fdt) && unlikely(need_darwin)) {
+		int err = darwin_fdtable_prepare(new_fdt);
+
+		if (err) {
+			__free_fdtable(new_fdt);
+			new_fdt = ERR_PTR(err);
+		}
+	}
 
 	/* make sure all fd_install() have seen resize_in_progress
 	 * or have finished their rcu_read_lock_sched() section.
@@ -273,6 +289,8 @@ static int expand_fdtable(struct files_struct *files, unsigned int nr)
 	rcu_assign_pointer(files->fdt, new_fdt);
 	if (cur_fdt != &files->fdtab)
 		call_rcu(&cur_fdt->rcu, free_fdtable_rcu);
+	else
+		darwin_fdtable_retire_embedded(cur_fdt);
 	/* coupled with smp_rmb() in fd_install() */
 	smp_wmb();
 	return 0;
@@ -285,7 +303,7 @@ static int expand_fdtable(struct files_struct *files, unsigned int nr)
  * Return <0 error code on error; 0 on success.
  * The files->file_lock should be held on entry, and will be held on exit.
  */
-static int expand_files(struct files_struct *files, unsigned int nr)
+int expand_files(struct files_struct *files, unsigned int nr)
 	__releases(files->file_lock)
 	__acquires(files->file_lock)
 {
@@ -319,18 +337,18 @@ repeat:
 	return error;
 }
 
-static inline void __set_close_on_exec(unsigned int fd, struct fdtable *fdt,
-				       bool set)
+void __set_close_on_exec(unsigned int fd, struct fdtable *fdt, bool set)
 {
 	if (set) {
-		__set_bit(fd, fdt->close_on_exec);
+		if (!test_bit(fd, fdt->close_on_exec))
+			__set_bit(fd, fdt->close_on_exec);
 	} else {
 		if (test_bit(fd, fdt->close_on_exec))
 			__clear_bit(fd, fdt->close_on_exec);
 	}
 }
 
-static inline void __set_open_fd(unsigned int fd, struct fdtable *fdt, bool set)
+void __set_open_fd(unsigned int fd, struct fdtable *fdt, bool set)
 {
 	__set_bit(fd, fdt->open_fds);
 	__set_close_on_exec(fd, fdt, set);
@@ -368,24 +386,31 @@ static unsigned int sane_fdtable_size(struct fdtable *fdt, struct fd_range *punc
 	if (last == fdt->max_fds)
 		return NR_OPEN_DEFAULT;
 	if (punch_hole && punch_hole->to >= last && punch_hole->from <= last) {
+#ifdef CONFIG_BINFMT_MACHO
+		/* Leave protected slots for close_range() to report and preserve. */
+		while (last >= punch_hole->from) {
+			unsigned int prev;
+
+			if (darwin_fd_guard_flags(fdt, last) & DARWIN_GUARD_CLOSE)
+				break;
+			prev = find_last_bit(fdt->open_fds, last);
+			if (prev == last)
+				return NR_OPEN_DEFAULT;
+			last = prev;
+		}
+#else
 		last = find_last_bit(fdt->open_fds, punch_hole->from);
 		if (last == punch_hole->from)
 			return NR_OPEN_DEFAULT;
+#endif
 	}
 	return ALIGN(last + 1, BITS_PER_LONG);
 }
 
-/*
- * Allocate a new descriptor table and copy contents from the passed in
- * instance.  Returns a pointer to cloned table on success, ERR_PTR()
- * on failure.  For 'punch_hole' see sane_fdtable_size().
- */
-struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_hole)
+static struct files_struct *alloc_files_struct(void)
 {
 	struct files_struct *newf;
-	struct file **old_fds, **new_fds;
-	unsigned int open_files, i;
-	struct fdtable *old_fdt, *new_fdt;
+	struct fdtable *new_fdt;
 
 	newf = kmem_cache_alloc(files_cachep, GFP_KERNEL);
 	if (!newf)
@@ -403,6 +428,44 @@ struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_ho
 	new_fdt->open_fds = newf->open_fds_init;
 	new_fdt->full_fds_bits = newf->full_fds_bits_init;
 	new_fdt->fd = &newf->fd_array[0];
+	darwin_fdtable_init(new_fdt);
+	return newf;
+}
+
+struct files_struct *alloc_empty_files(void)
+{
+	struct files_struct *newf = alloc_files_struct();
+
+	if (IS_ERR(newf))
+		return newf;
+
+	newf->close_on_exec_init[0] = 0;
+	newf->open_fds_init[0] = 0;
+	newf->full_fds_bits_init[0] = 0;
+	memset(newf->fd_array, 0, sizeof(newf->fd_array));
+	rcu_assign_pointer(newf->fdt, &newf->fdtab);
+	return newf;
+}
+
+/*
+ * Allocate a new descriptor table and copy contents from the passed in
+ * instance.  Returns a pointer to cloned table on success, ERR_PTR()
+ * on failure.  For 'punch_hole' see sane_fdtable_size().
+ */
+struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_hole,
+			   bool for_fork)
+{
+	struct files_struct *newf;
+	struct file **old_fds, **new_fds;
+	unsigned int open_files, i;
+	struct fdtable *old_fdt, *new_fdt;
+	bool old_has_guards;
+
+	newf = alloc_files_struct();
+	if (IS_ERR(newf))
+		return newf;
+
+	new_fdt = &newf->fdtab;
 
 	spin_lock(&oldf->file_lock);
 	old_fdt = files_fdtable(oldf);
@@ -411,16 +474,40 @@ struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_ho
 	/*
 	 * Check whether we need to allocate a larger fd array and fd set.
 	 */
-	while (unlikely(open_files > new_fdt->max_fds)) {
+	for (;;) {
+		bool need_resize = unlikely(open_files > new_fdt->max_fds);
+		bool need_guards = !for_fork &&
+				   unlikely(darwin_fdtable_has_guards(old_fdt));
+
+		if (!need_resize && !need_guards)
+			break;
+#ifdef CONFIG_BINFMT_MACHO
+		if (!need_resize && READ_ONCE(new_fdt->darwin))
+			break;
+#endif
 		spin_unlock(&oldf->file_lock);
 
-		if (new_fdt != &newf->fdtab)
-			__free_fdtable(new_fdt);
+		if (need_resize) {
+			if (new_fdt != &newf->fdtab)
+				__free_fdtable(new_fdt);
+			else
+				darwin_fdtable_free(new_fdt);
 
-		new_fdt = alloc_fdtable(open_files);
-		if (IS_ERR(new_fdt)) {
-			kmem_cache_free(files_cachep, newf);
-			return ERR_CAST(new_fdt);
+			new_fdt = alloc_fdtable(open_files);
+			if (IS_ERR(new_fdt)) {
+				kmem_cache_free(files_cachep, newf);
+				return ERR_CAST(new_fdt);
+			}
+		}
+		if (unlikely(need_guards)) {
+			int err = darwin_fdtable_prepare(new_fdt);
+
+			if (err) {
+				if (new_fdt != &newf->fdtab)
+					__free_fdtable(new_fdt);
+				kmem_cache_free(files_cachep, newf);
+				return ERR_PTR(err);
+			}
 		}
 
 		/*
@@ -434,6 +521,7 @@ struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_ho
 	}
 
 	copy_fd_bitmaps(new_fdt, old_fdt, open_files / BITS_PER_LONG);
+	old_has_guards = darwin_fdtable_has_guards(old_fdt);
 
 	old_fds = old_fdt->fd;
 	new_fds = new_fdt->fd;
@@ -452,12 +540,21 @@ struct files_struct *dup_fd(struct files_struct *oldf, struct fd_range *punch_ho
 	 * Instead of trying to placate userspace racing with itself, we
 	 * ref the file if we see it and mark the fd slot as unused otherwise.
 	 */
-	for (i = open_files; i != 0; i--) {
+	for (i = 0; i < open_files; i++) {
 		struct file *f = rcu_dereference_raw(*old_fds++);
+
+		/* Every Mach guarded descriptor closes on fork. */
+		if (for_fork && unlikely(old_has_guards) &&
+		    darwin_fd_guard_flags(old_fdt, i)) {
+			f = NULL;
+			__set_close_on_exec(i, new_fdt, false);
+		}
 		if (f) {
 			get_file(f);
+			if (!for_fork && unlikely(old_has_guards))
+				darwin_fdtable_copy_guard(new_fdt, old_fdt, i);
 		} else {
-			__clear_open_fd(open_files - i, new_fdt);
+			__clear_open_fd(i, new_fdt);
 		}
 		rcu_assign_pointer(*new_fds++, f);
 	}
@@ -491,6 +588,7 @@ static struct fdtable *close_files(struct files_struct * files)
 			if (set & 1) {
 				struct file *file = fdt->fd[i];
 				if (file) {
+					darwin_close_watched_fd(files, fdt, i, file);
 					filp_close(file, files);
 					cond_resched();
 				}
@@ -511,6 +609,8 @@ void put_files_struct(struct files_struct *files)
 		/* free the arrays if they are not embedded */
 		if (fdt != &files->fdtab)
 			__free_fdtable(fdt);
+		else
+			darwin_fdtable_free(fdt);
 		kmem_cache_free(files_cachep, files);
 	}
 }
@@ -622,9 +722,11 @@ int get_unused_fd_flags(unsigned flags)
 }
 EXPORT_SYMBOL(get_unused_fd_flags);
 
-static void __put_unused_fd(struct files_struct *files, unsigned int fd)
+void __put_unused_fd(struct files_struct *files, unsigned int fd)
 {
 	struct fdtable *fdt = files_fdtable(files);
+
+	darwin_clear_fd_guard(fdt, fd);
 	__clear_open_fd(fd, fdt);
 	if (fd < files->next_fd)
 		files->next_fd = fd;
@@ -701,17 +803,20 @@ void fd_install(unsigned int fd, struct file *file)
 EXPORT_SYMBOL(fd_install);
 
 /**
- * file_close_fd_locked - return file associated with fd
+ * take_fd_locked - remove a file from the descriptor table
  * @files: file struct to retrieve file from
  * @fd: file descriptor to retrieve file for
+ *
+ * @guard: optional token for a Mach guarded descriptor
  *
  * Doesn't take a separate reference count.
  *
  * Context: files_lock must be held.
  *
- * Returns: The file associated with @fd (NULL if @fd is not open)
+ * Returns: The detached file or an error pointer.
  */
-struct file *file_close_fd_locked(struct files_struct *files, unsigned fd)
+struct file *take_fd_locked(struct files_struct *files, unsigned int fd,
+			    const u64 *guard)
 {
 	struct fdtable *fdt = files_fdtable(files);
 	struct file *file;
@@ -719,29 +824,47 @@ struct file *file_close_fd_locked(struct files_struct *files, unsigned fd)
 	lockdep_assert_held(&files->file_lock);
 
 	if (fd >= fdt->max_fds)
-		return NULL;
+		return ERR_PTR(-EBADF);
 
 	fd = array_index_nospec(fd, fdt->max_fds);
 	file = rcu_dereference_raw(fdt->fd[fd]);
-	if (file) {
-		rcu_assign_pointer(fdt->fd[fd], NULL);
-		__put_unused_fd(files, fd);
+	if (!file)
+		return ERR_PTR(-EBADF);
+	{
+		int err = darwin_take_fd_check(fdt, fd, guard);
+
+		if (err)
+			return ERR_PTR(err);
 	}
+	darwin_close_watched_fd(files, fdt, fd, file);
+	rcu_assign_pointer(fdt->fd[fd], NULL);
+	__put_unused_fd(files, fd);
 	return file;
 }
 
-int close_fd(unsigned fd)
+struct file *file_close_fd_locked(struct files_struct *files, unsigned fd)
+{
+	struct file *file = take_fd_locked(files, fd, NULL);
+
+	return IS_ERR(file) ? NULL : file;
+}
+
+struct file *file_take_fd(unsigned int fd, const u64 *guard)
 {
 	struct files_struct *files = current->files;
 	struct file *file;
 
 	spin_lock(&files->file_lock);
-	file = file_close_fd_locked(files, fd);
+	file = take_fd_locked(files, fd, guard);
 	spin_unlock(&files->file_lock);
-	if (!file)
-		return -EBADF;
+	return file;
+}
 
-	return filp_close(file, files);
+int close_fd(unsigned fd)
+{
+	struct file *file = file_take_fd(fd, NULL);
+
+	return IS_ERR(file) ? PTR_ERR(file) : filp_close(file, current->files);
 }
 EXPORT_SYMBOL(close_fd);
 
@@ -772,12 +895,13 @@ static inline void __range_cloexec(struct files_struct *cur_fds,
 	spin_unlock(&cur_fds->file_lock);
 }
 
-static inline void __range_close(struct files_struct *files, unsigned int fd,
-				 unsigned int max_fd)
+static int __range_close(struct files_struct *files, unsigned int fd,
+			 unsigned int max_fd)
 {
 	struct file *file;
 	struct fdtable *fdt;
 	unsigned n;
+	int ret = 0;
 
 	spin_lock(&files->file_lock);
 	fdt = files_fdtable(files);
@@ -787,21 +911,26 @@ static inline void __range_close(struct files_struct *files, unsigned int fd,
 	for (fd = find_next_bit(fdt->open_fds, max_fd + 1, fd);
 	     fd <= max_fd;
 	     fd = find_next_bit(fdt->open_fds, max_fd + 1, fd + 1)) {
-		file = file_close_fd_locked(files, fd);
-		if (file) {
+		file = take_fd_locked(files, fd, NULL);
+		if (!IS_ERR(file)) {
 			spin_unlock(&files->file_lock);
 			filp_close(file, files);
 			cond_resched();
 			spin_lock(&files->file_lock);
 			fdt = files_fdtable(files);
-		} else if (need_resched()) {
-			spin_unlock(&files->file_lock);
-			cond_resched();
-			spin_lock(&files->file_lock);
-			fdt = files_fdtable(files);
+		} else {
+			if (PTR_ERR(file) == -EPERM)
+				ret = -EPERM;
+			if (need_resched()) {
+				spin_unlock(&files->file_lock);
+				cond_resched();
+				spin_lock(&files->file_lock);
+				fdt = files_fdtable(files);
+			}
 		}
 	}
 	spin_unlock(&files->file_lock);
+	return ret;
 }
 
 /**
@@ -813,13 +942,15 @@ static inline void __range_close(struct files_struct *files, unsigned int fd,
  *
  * This closes a range of file descriptors. All file descriptors
  * from @fd up to and including @max_fd are closed.
- * Currently, errors to close a given file descriptor are ignored.
+ * Ordinary close errors are ignored. Mach-protected descriptors stay open
+ * and cause EPERM, even if other descriptors in the range were closed.
  */
 SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
 		unsigned int, flags)
 {
 	struct task_struct *me = current;
 	struct files_struct *cur_fds = me->files, *fds = NULL;
+	int ret = 0;
 
 	if (flags & ~(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC))
 		return -EINVAL;
@@ -838,7 +969,7 @@ SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
 		if (flags & CLOSE_RANGE_CLOEXEC)
 			punch_hole = NULL;
 
-		fds = dup_fd(cur_fds, punch_hole);
+		fds = dup_fd(cur_fds, punch_hole, false);
 		if (IS_ERR(fds))
 			return PTR_ERR(fds);
 		/*
@@ -851,7 +982,7 @@ SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
 	if (flags & CLOSE_RANGE_CLOEXEC)
 		__range_cloexec(cur_fds, fd, max_fd);
 	else
-		__range_close(cur_fds, fd, max_fd);
+		ret = __range_close(cur_fds, fd, max_fd);
 
 	if (fds) {
 		/*
@@ -864,7 +995,7 @@ SYSCALL_DEFINE3(close_range, unsigned int, fd, unsigned int, max_fd,
 		put_files_struct(fds);
 	}
 
-	return 0;
+	return ret;
 }
 
 /**
@@ -911,6 +1042,7 @@ void do_close_on_exec(struct files_struct *files)
 			file = fdt->fd[fd];
 			if (!file)
 				continue;
+			darwin_close_watched_fd(files, fdt, fd, file);
 			rcu_assign_pointer(fdt->fd[fd], NULL);
 			__put_unused_fd(files, fd);
 			spin_unlock(&files->file_lock);
@@ -1090,8 +1222,8 @@ static inline struct file *__fget_files_rcu(struct files_struct *files,
 	}
 }
 
-static struct file *__fget_files(struct files_struct *files, unsigned int fd,
-				 fmode_t mask)
+struct file *__fget_files(struct files_struct *files, unsigned int fd,
+			  fmode_t mask)
 {
 	struct file *file;
 
@@ -1177,7 +1309,7 @@ EXPORT_SYMBOL(fget_task_next);
  *
  * See also the documentation in rust/kernel/file.rs.
  */
-static inline struct fd __fget_light(unsigned int fd, fmode_t mask)
+struct fd __fget_light(unsigned int fd, fmode_t mask)
 {
 	struct files_struct *files = current->files;
 	struct file *file;
@@ -1249,9 +1381,8 @@ bool file_seek_cur_needs_f_lock(struct file *file)
 	return true;
 }
 
-struct fd fdget_pos(unsigned int fd)
+struct fd lock_fd_pos(struct fd f)
 {
-	struct fd f = fdget(fd);
 	struct file *file = fd_file(f);
 
 	if (likely(file) && file_needs_f_pos_lock(file)) {
@@ -1259,6 +1390,11 @@ struct fd fdget_pos(unsigned int fd)
 		mutex_lock(&file->f_pos_lock);
 	}
 	return f;
+}
+
+struct fd fdget_pos(unsigned int fd)
+{
+	return lock_fd_pos(fdget(fd));
 }
 
 void __f_unlock_pos(struct file *f)
@@ -1272,12 +1408,20 @@ void __f_unlock_pos(struct file *f)
  * file count (done either by fdget() or by fork()).
  */
 
-void set_close_on_exec(unsigned int fd, int flag)
+int set_close_on_exec(unsigned int fd, int flag)
 {
 	struct files_struct *files = current->files;
+	int ret = 0;
+
 	spin_lock(&files->file_lock);
-	__set_close_on_exec(fd, files_fdtable(files), flag);
+	if (!files_lookup_fd_locked(files, fd))
+		ret = -EBADF;
+	else if (!flag && darwin_fd_guard_flags(files_fdtable(files), fd))
+		ret = -EPERM;
+	else
+		__set_close_on_exec(fd, files_fdtable(files), flag);
 	spin_unlock(&files->file_lock);
+	return ret;
 }
 
 bool get_close_on_exec(unsigned int fd)
@@ -1325,8 +1469,15 @@ __releases(&files->file_lock)
 	fdt = files_fdtable(files);
 	fd = array_index_nospec(fd, fdt->max_fds);
 	tofree = rcu_dereference_raw(fdt->fd[fd]);
+	if (darwin_fd_guard_flags(fdt, fd) & DARWIN_GUARD_CLOSE) {
+		spin_unlock(&files->file_lock);
+		return -EPERM;
+	}
 	if (!tofree && fd_is_open(fd, fdt))
 		goto Ebusy;
+	if (tofree)
+		darwin_close_watched_fd(files, fdt, fd, tofree);
+	darwin_clear_fd_guard(fdt, fd);
 	get_file(file);
 	rcu_assign_pointer(fdt->fd[fd], file);
 	__set_open_fd(fd, fdt, flags & O_CLOEXEC);
@@ -1445,6 +1596,10 @@ static int ksys_dup3(unsigned int oldfd, unsigned int newfd, int flags)
 			goto Ebadf;
 		goto out_unlock;
 	}
+	if (darwin_fd_guard_flags(files_fdtable(files), oldfd) & DARWIN_GUARD_DUP) {
+		err = -EPERM;
+		goto out_unlock;
+	}
 	return do_dup2(files, file, newfd, flags);
 
 Ebadf:
@@ -1466,13 +1621,14 @@ SYSCALL_DEFINE2(dup2, unsigned int, oldfd, unsigned int, newfd)
 		struct file *f;
 		int retval = oldfd;
 
-		rcu_read_lock();
-		f = __fget_files_rcu(files, oldfd, 0);
+		spin_lock(&files->file_lock);
+		f = files_lookup_fd_locked(files, oldfd);
 		if (!f)
 			retval = -EBADF;
-		rcu_read_unlock();
-		if (f)
-			fput(f);
+		else if (darwin_fd_guard_flags(files_fdtable(files), oldfd) &
+			 DARWIN_GUARD_DUP)
+			retval = -EPERM;
+		spin_unlock(&files->file_lock);
 		return retval;
 	}
 	return ksys_dup3(oldfd, newfd, 0);
@@ -1481,8 +1637,10 @@ SYSCALL_DEFINE2(dup2, unsigned int, oldfd, unsigned int, newfd)
 SYSCALL_DEFINE1(dup, unsigned int, fildes)
 {
 	int ret = -EBADF;
-	struct file *file = fget_raw(fildes);
+	struct file *file = fget_darwin_allowed(fildes, DARWIN_GUARD_DUP);
 
+	if (IS_ERR(file))
+		return PTR_ERR(file);
 	if (file) {
 		ret = get_unused_fd_flags(0);
 		if (ret >= 0)
@@ -1497,6 +1655,7 @@ int f_dupfd(unsigned int from, struct file *file, unsigned flags)
 {
 	unsigned long nofile = rlimit(RLIMIT_NOFILE);
 	int err;
+
 	if (from >= nofile)
 		return -EINVAL;
 	err = alloc_fd(from, nofile, flags);

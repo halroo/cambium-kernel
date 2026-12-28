@@ -40,6 +40,7 @@
 #include <linux/part_stat.h>
 #include <linux/sched/sysctl.h>
 #include <linux/blk-crypto.h>
+#include <linux/darwin.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/block.h>
@@ -805,6 +806,17 @@ static blk_status_t blk_validate_atomic_write_op_size(struct request_queue *q,
 	return BLK_STS_OK;
 }
 
+static void bio_set_task_ioprio(struct bio *bio)
+{
+	/* Use the submitting thread's priority only when none was supplied. */
+	if (IOPRIO_PRIO_CLASS(bio->bi_ioprio) == IOPRIO_CLASS_NONE)
+		bio->bi_ioprio = get_current_ioprio();
+
+	bio->bi_ioprio = darwin_ioprio_limit(current, bio->bi_ioprio);
+	if (unlikely(darwin_task_is_bg_io(current)))
+		bio_set_flag(bio, BIO_DARWIN_BACKGROUND);
+}
+
 /**
  * submit_bio_noacct - re-submit a bio to the block device layer for I/O
  * @bio:  The bio describing the location in memory and on the device.
@@ -934,9 +946,7 @@ EXPORT_SYMBOL(submit_bio_noacct);
 
 static void bio_set_ioprio(struct bio *bio)
 {
-	/* Nobody set ioprio so far? Initialize it based on task's nice value */
-	if (IOPRIO_PRIO_CLASS(bio->bi_ioprio) == IOPRIO_CLASS_NONE)
-		bio->bi_ioprio = get_current_ioprio();
+	bio_set_task_ioprio(bio);
 	blkcg_set_ioprio(bio);
 }
 

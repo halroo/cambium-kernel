@@ -23,6 +23,7 @@
  * formats.
  */
 
+#include <linux/darwin.h>
 #include <linux/kernel_read_file.h>
 #include <linux/slab.h>
 #include <linux/file.h>
@@ -49,6 +50,7 @@
 #include <linux/binfmts.h>
 #include <linux/utsname.h>
 #include <linux/pid_namespace.h>
+#include <linux/ptrace.h>
 #include <linux/module.h>
 #include <linux/namei.h>
 #include <linux/mount.h>
@@ -915,9 +917,11 @@ static int exec_mmap(struct linux_binprm *bprm)
 /* Release the address space replaced by exec, outside the exec locks. */
 static void exec_mm_put_old(struct mm_struct *old_mm)
 {
-	setmax_mm_hiwater_rss(&current->signal->maxrss, old_mm);
+	if (likely(darwin_exec_keep_old_hiwater()))
+		setmax_mm_hiwater_rss(&current->signal->maxrss, old_mm);
 	mm_update_next_owner(old_mm);
 	mmput(old_mm);
+	darwin_exec_clear_shared_fork();
 }
 
 static int de_thread(struct task_struct *tsk)
@@ -1007,6 +1011,7 @@ static int de_thread(struct task_struct *tsk)
 		/* Become a process group leader with the old leader's pid.
 		 * The old leader becomes a thread of the this thread group.
 		 */
+		macho_ptrace_exec_anchor(leader, tsk);
 		exchange_tids(tsk, leader);
 		transfer_pid(leader, tsk, PIDTYPE_TGID);
 		transfer_pid(leader, tsk, PIDTYPE_PGID);
@@ -1133,25 +1138,39 @@ static void posixtimer_exec(struct task_struct *me)
  * signal (via de_thread() or coredump), or will have SEGV raised
  * (after exec_mmap()) by search_binary_handler (see below).
  */
-int begin_new_exec(struct linux_binprm * bprm)
+int begin_new_exec_checked(struct linux_binprm *bprm,
+			   int (*check)(struct linux_binprm *, void *), void *data)
 {
 	struct task_struct *me = current;
 	int retval;
+
+	retval = darwin_bprm_admit_non_macho(bprm);
+	if (retval)
+		return retval;
 
 	/* A pending PT_INTERP substitution this format cannot consume. */
 	if (bprm->loader)
 		return -ENOEXEC;
 
-	/* Once we are committed compute the creds */
+	/* Compute final credentials before the format's admission check. */
 	retval = bprm_creds_from_file(bprm);
+	if (retval)
+		return retval;
+	if (check) {
+		retval = check(bprm, data);
+		if (retval)
+			return retval;
+	}
+
+	/* Keep the old group on recoverable exec or setpgid failures. */
+	retval = darwin_bprm_apply_pgroup(bprm);
 	if (retval)
 		return retval;
 
 	/*
-	 * This tracepoint marks the point before flushing the old exec where
-	 * the current task is still unchanged, but errors are fatal (point of
-	 * no return). The later "sched_process_exec" tracepoint is called after
-	 * the current task has successfully switched to the new exec.
+	 * This tracepoint marks the point before flushing the old image.
+	 * Errors from here on are fatal. The later "sched_process_exec"
+	 * tracepoint is called after switching to the new image.
 	 */
 	trace_sched_prepare_exec(current, bprm);
 
@@ -1185,9 +1204,11 @@ int begin_new_exec(struct linux_binprm * bprm)
 	current->fs->in_exec = 0;
 
 	/* Ensure the files table is not shared. */
-	retval = unshare_files();
-	if (retval)
-		goto out;
+	if (!darwin_bprm_try_commit_files(bprm)) {
+		retval = unshare_files();
+		if (retval)
+			goto out;
+	}
 
 	/*
 	 * We have to apply CLOEXEC before we change whether the process is
@@ -1220,12 +1241,14 @@ int begin_new_exec(struct linux_binprm * bprm)
 	/*
 	 * Release all of the old mmap stuff
 	 */
+	darwin_bprm_before_exec_mmap(bprm);
 	acct_arg_size(bprm, 0);
 	retval = exec_mmap(bprm);
 	if (retval)
 		goto out;
 
 	bprm->mm = NULL;
+	darwin_exec_after_mmap(me);
 
 	retval = exec_task_namespaces();
 	if (retval)
@@ -1316,6 +1339,7 @@ int begin_new_exec(struct linux_binprm * bprm)
 
 	commit_creds(bprm->cred);
 	bprm->cred = NULL;
+	darwin_cred_exec_reset();
 
 	/*
 	 * Disable monitoring for regular users
@@ -1356,6 +1380,11 @@ out_unlock:
 
 out:
 	return retval;
+}
+
+int begin_new_exec(struct linux_binprm *bprm)
+{
+	return begin_new_exec_checked(bprm, NULL, NULL);
 }
 EXPORT_SYMBOL(begin_new_exec);
 
@@ -1424,8 +1453,20 @@ EXPORT_SYMBOL(finalize_exec);
  */
 static int prepare_bprm_creds(struct linux_binprm *bprm)
 {
+	int error;
+
 	if (mutex_lock_interruptible(&current->signal->cred_guard_mutex))
 		return -ERESTARTNOINTR;
+	error = darwin_cred_refresh();
+	if (error) {
+		mutex_unlock(&current->signal->cred_guard_mutex);
+		return error;
+	}
+
+	if (darwin_bprm_reject_seccomp(bprm)) {
+		mutex_unlock(&current->signal->cred_guard_mutex);
+		return -EOPNOTSUPP;
+	}
 
 	bprm->cred = prepare_exec_creds();
 	if (likely(bprm->cred))
@@ -1479,6 +1520,7 @@ void bprm_drop_loader(struct linux_binprm *bprm)
 
 static void free_bprm(struct linux_binprm *bprm)
 {
+	darwin_bprm_free(bprm);
 	if (bprm->mm) {
 		acct_arg_size(bprm, 0);
 		mmput(bprm->mm);
@@ -1606,7 +1648,7 @@ static void check_unsafe_exec(struct linux_binprm *bprm)
 	struct task_struct *p = current, *t;
 	unsigned n_fs;
 
-	if (p->ptrace)
+	if (p->ptrace || macho_ptrace_group_traced(p))
 		bprm->unsafe |= LSM_UNSAFE_PTRACE;
 
 	/*
@@ -1817,6 +1859,8 @@ static int exec_binprm(struct linux_binprm *bprm)
 		if (!bprm->interpreter)
 			break;
 
+		if (darwin_bprm_is_recovery_spawn(bprm))
+			return -EACCES;
 		/* A stashed PT_INTERP substitute belonged to the replaced file. */
 		bprm_drop_loader(bprm);
 
@@ -1836,8 +1880,10 @@ static int exec_binprm(struct linux_binprm *bprm)
 		}
 	}
 
+	darwin_bprm_finish_exec(bprm);
 	audit_bprm(bprm);
 	trace_sched_process_exec(current, old_pid, bprm);
+	macho_proc_notify(current, MACHO_NOTE_EXEC, 0);
 	ptrace_event(PTRACE_EVENT_EXEC, old_vpid);
 	proc_exec_connector(current);
 	return 0;
@@ -1897,10 +1943,9 @@ out:
 	return retval;
 }
 
-static int do_execveat_common(int fd, struct filename *filename,
-			      struct user_arg_ptr argv,
-			      struct user_arg_ptr envp,
-			      int flags)
+static int do_execveat_checked(int fd, struct filename *filename,
+			       struct user_arg_ptr argv, struct user_arg_ptr envp,
+			       int flags, bool recovery_spawn, const struct darwin_spawn_exec *spawn)
 {
 	int retval;
 
@@ -1921,6 +1966,12 @@ static int do_execveat_common(int fd, struct filename *filename,
 	CLASS(bprm, bprm)(fd, filename, flags);
 	if (IS_ERR(bprm))
 		return PTR_ERR(bprm);
+
+#ifdef CONFIG_BINFMT_MACHO
+	retval = macho_bprm_init_spawn(bprm, recovery_spawn, spawn);
+	if (retval)
+		return retval;
+#endif
 
 	retval = count(argv, MAX_ARG_STRINGS);
 	if (retval < 0)
@@ -1966,6 +2017,13 @@ static int do_execveat_common(int fd, struct filename *filename,
 	}
 
 	return bprm_execve(bprm);
+}
+
+static int do_execveat_common(int fd, struct filename *filename,
+			     struct user_arg_ptr argv, struct user_arg_ptr envp,
+			     int flags)
+{
+	return do_execveat_checked(fd, filename, argv, envp, flags, false, NULL);
 }
 
 int kernel_execve(const char *kernel_filename,
@@ -2031,6 +2089,17 @@ static inline struct user_arg_ptr native_arg(const char __user *const __user *p)
 {
 	return (struct user_arg_ptr){.ptr.native = p};
 }
+
+#ifdef CONFIG_BINFMT_MACHO
+int do_execveat_darwin(int fd, struct filename *filename,
+		       const char __user *const __user *argv,
+		       const char __user *const __user *envp,
+		       bool recovery_spawn, const struct darwin_spawn_exec *spawn)
+{
+	return do_execveat_checked(fd, filename, native_arg(argv), native_arg(envp),
+				   0, recovery_spawn, spawn);
+}
+#endif
 
 SYSCALL_DEFINE3(execve,
 		const char __user *, filename,

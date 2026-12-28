@@ -3,6 +3,7 @@
  * Copyright 2012 Red Hat Inc
  */
 
+#include <drm/drm_cache.h>
 #include <linux/dma-buf.h>
 #include <linux/highmem.h>
 #include <linux/dma-resv.h>
@@ -257,8 +258,12 @@ static int i915_gem_object_get_pages_dmabuf(struct drm_i915_gem_object *obj)
 	 * the driver.
 	 */
 	if (i915_gem_object_can_bypass_llc(obj) ||
-	    (!HAS_LLC(i915) && !IS_DG1(i915)))
-		wbinvd_on_all_cpus();
+	    (!HAS_LLC(i915) && !IS_DG1(i915))) {
+		if (obj->base.import_attach->dmabuf->ops->cpu_cached_sysmem)
+			drm_clflush_sg(sgt);
+		else
+			wbinvd_on_all_cpus();
+	}
 
 	__i915_gem_object_set_pages(obj, sgt);
 
@@ -282,6 +287,7 @@ struct drm_gem_object *i915_gem_prime_import(struct drm_device *dev,
 					     struct dma_buf *dma_buf)
 {
 	static struct lock_class_key lock_class;
+	struct drm_i915_private *i915 = to_i915(dev);
 	struct dma_buf_attachment *attach;
 	struct drm_i915_gem_object *obj;
 	int ret;
@@ -322,15 +328,21 @@ struct drm_gem_object *i915_gem_prime_import(struct drm_device *dev,
 	obj->base.import_attach = attach;
 	obj->base.resv = dma_buf->resv;
 
-	/* We use GTT as shorthand for a coherent domain, one that is
-	 * neither in the GPU cache nor in the CPU cache, where all
-	 * writes are immediately visible in memory. (That's not strictly
-	 * true, but it's close! There are internal buffers such as the
-	 * write-combined buffer or a delay through the chipset for GTT
-	 * writes that do require us to treat GTT as a separate cache domain.)
-	 */
-	obj->read_domains = I915_GEM_DOMAIN_GTT;
-	obj->write_domain = 0;
+	if (dma_buf->ops->cpu_cached_sysmem && (HAS_LLC(i915) || HAS_SNOOP(i915))) {
+		obj->read_domains = I915_GEM_DOMAIN_CPU;
+		obj->write_domain = I915_GEM_DOMAIN_CPU;
+		i915_gem_object_set_cache_coherency(obj, I915_CACHE_LLC);
+	} else {
+		/* We use GTT as shorthand for a coherent domain, one that is
+		 * neither in the GPU cache nor in the CPU cache, where all
+		 * writes are immediately visible in memory. (That's not strictly
+		 * true, but it's close! There are internal buffers such as the
+		 * write-combined buffer or a delay through the chipset for GTT
+		 * writes that do require us to treat GTT as a separate cache domain.)
+		 */
+		obj->read_domains = I915_GEM_DOMAIN_GTT;
+		obj->write_domain = 0;
+	}
 
 	return &obj->base;
 

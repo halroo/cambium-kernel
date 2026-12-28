@@ -248,6 +248,8 @@ restart:
 		 * subsequent update.
 		 */
 		pmde = pmdp_get_lockless(pvmw->pmd);
+		if (pmd_is_macho_shared_borrow_addr(mm, pvmw->address, pmde))
+			goto next_pmd;
 
 		if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) &&
 		    (pmd_trans_huge(pmde) || pmd_is_migration_entry(pmde) ||

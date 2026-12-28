@@ -307,16 +307,19 @@ unsigned char tty_get_frame_size(unsigned int cflag)
 EXPORT_SYMBOL_GPL(tty_get_frame_size);
 
 /**
- * tty_set_termios - update termios values
+ * tty_set_termios_preserve - update termios values
  * @tty: tty to update
  * @new_termios: desired new value
+ * @preserve_lflag: local flags to preserve from previous termios
  *
  * Perform updates to the termios values set on this @tty. A master pty's
  * termios should never be set.
  *
  * Locking: &tty_struct->termios_rwsem
  */
-int tty_set_termios(struct tty_struct *tty, struct ktermios *new_termios)
+int tty_set_termios_preserve(struct tty_struct *tty,
+			     struct ktermios *new_termios,
+			     tcflag_t preserve_lflag)
 {
 	struct ktermios old_termios;
 	struct tty_ldisc *ld;
@@ -333,6 +336,8 @@ int tty_set_termios(struct tty_struct *tty, struct ktermios *new_termios)
 	down_write(&tty->termios_rwsem);
 	old_termios = tty->termios;
 	tty->termios = *new_termios;
+	tty->termios.c_lflag = (tty->termios.c_lflag & ~preserve_lflag) |
+			       (old_termios.c_lflag & preserve_lflag);
 	unset_locked_termios(tty, &old_termios);
 	/* Reset any ADDRB changes, ADDRB is changed through ->rs485_config() */
 	tty->termios.c_cflag ^= (tty->termios.c_cflag ^ old_termios.c_cflag) & ADDRB;
@@ -350,6 +355,11 @@ int tty_set_termios(struct tty_struct *tty, struct ktermios *new_termios)
 	}
 	up_write(&tty->termios_rwsem);
 	return 0;
+}
+
+int tty_set_termios(struct tty_struct *tty, struct ktermios *new_termios)
+{
+	return tty_set_termios_preserve(tty, new_termios, 0);
 }
 EXPORT_SYMBOL_GPL(tty_set_termios);
 

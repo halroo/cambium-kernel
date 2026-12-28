@@ -6,6 +6,7 @@
 #include <linux/path.h>
 #include <linux/slab.h>
 #include <linux/fs_struct.h>
+#include <linux/darwin.h>
 #include <linux/init_task.h>
 #include "internal.h"
 #include "mount.h"
@@ -71,6 +72,7 @@ void chroot_fs_refs(const struct path *old_root, const struct path *new_root)
 			write_seqlock(&fs->seq);
 			hits += replace_path(&fs->root, old_root, new_root);
 			hits += replace_path(&fs->pwd, old_root, new_root);
+			hits += darwin_fs_replace_root(fs, old_root, new_root);
 			while (hits--) {
 				count++;
 				path_get(new_root);
@@ -88,6 +90,7 @@ void free_fs_struct(struct fs_struct *fs)
 {
 	path_put(&fs->root);
 	path_put(&fs->pwd);
+	darwin_fs_free(fs);
 	kmem_cache_free(fs_cachep, fs);
 }
 
@@ -118,6 +121,11 @@ struct fs_struct *copy_fs_struct(struct fs_struct *old)
 		fs->in_exec = 0;
 		seqlock_init(&fs->seq);
 		fs->umask = old->umask;
+		darwin_fs_init(fs);
+		if (darwin_fs_copy(fs, old)) {
+			kmem_cache_free(fs_cachep, fs);
+			return NULL;
+		}
 
 		read_seqlock_excl(&old->seq);
 		fs->root = old->root;

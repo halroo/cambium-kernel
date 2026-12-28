@@ -48,6 +48,7 @@
 #include <linux/sched/mm.h>
 #include <linux/ksm.h>
 #include <linux/memfd.h>
+#include <linux/darwin.h>
 
 #include <linux/uaccess.h>
 #include <asm/cacheflush.h>
@@ -335,8 +336,8 @@ static inline bool file_mmap_ok(struct file *file, struct inode *inode,
  * Returns: Either an error, or the address at which the requested mapping has
  * been performed.
  */
-unsigned long do_mmap(struct file *file, unsigned long addr,
-			unsigned long len, unsigned long prot,
+unsigned long __do_mmap(struct file *file, unsigned long addr,
+			unsigned long len, unsigned long prot, u32 max_prot,
 			unsigned long flags, vma_flags_t vma_flags,
 			unsigned long pgoff, unsigned long *populate,
 			struct list_head *uf)
@@ -357,9 +358,14 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 	 * (the exception is when the underlying filesystem is noexec
 	 *  mounted, in which case we don't add PROT_EXEC.)
 	 */
-	if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC))
-		if (!(file && path_noexec(&file->f_path)))
+	if ((prot & PROT_READ) && (current->personality & READ_IMPLIES_EXEC) &&
+	    !(file && path_noexec(&file->f_path))) {
+#ifdef CONFIG_BINFMT_MACHO
+		if (!vma_flags_test(&vma_flags, VMA_MACHO_RESILIENT_CODESIGN_BIT) &&
+		    (max_prot & PROT_EXEC))
+#endif
 			prot |= PROT_EXEC;
+	}
 
 	/* force arch specific MAP_FIXED handling in get_unmapped_area */
 	if (flags & MAP_FIXED_NOREPLACE)
@@ -408,6 +414,20 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 	vma_flags_set_mask(&vma_flags, mm->def_vma_flags);
 	vma_flags_set(&vma_flags, VMA_MAYREAD_BIT, VMA_MAYWRITE_BIT,
 		      VMA_MAYEXEC_BIT);
+#ifdef CONFIG_BINFMT_MACHO
+	darwin_unixlib_tag_mmap(file, prot, &max_prot, &vma_flags);
+	if (vma_flags_test(&vma_flags, VMA_MACHO_UNIXLIB_BIT))
+		max_prot &= ~PROT_WRITE;
+	if (vma_flags_test(&vma_flags, VMA_MACHO_RESILIENT_CODESIGN_BIT))
+		/* Darwin caps maximum protection at the mapping's initial access. */
+		max_prot &= prot;
+	if (!(max_prot & PROT_READ))
+		vma_flags_clear(&vma_flags, VMA_MAYREAD_BIT);
+	if (!(max_prot & PROT_WRITE))
+		vma_flags_clear(&vma_flags, VMA_MAYWRITE_BIT);
+	if (!(max_prot & PROT_EXEC))
+		vma_flags_clear(&vma_flags, VMA_MAYEXEC_BIT);
+#endif
 
 	/* Obtain the address to map to. we verify (or select) it and ensure
 	 * that it represents a valid section of the address space.
@@ -433,6 +453,19 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 		unsigned long flags_mask;
 		int err;
 
+		if (darwin_shm_backing(&file->f_path)) {
+			unsigned long pages;
+
+			if ((flags & MAP_TYPE) != MAP_SHARED)
+				return -EINVAL;
+			if ((prot & PROT_WRITE) && !(file->f_mode & FMODE_WRITE))
+				return -EPERM;
+			if (shmem_darwin_state(inode) != SHMEM_DARWIN_ALLOCATED)
+				return -EINVAL;
+			pages = i_size_read(inode) >> PAGE_SHIFT;
+			if (pgoff > pages || (len >> PAGE_SHIFT) > pages - pgoff)
+				return -EINVAL;
+		}
 		if (!file_mmap_ok(file, inode, pgoff, len))
 			return -EOVERFLOW;
 
@@ -578,18 +611,45 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 	return addr;
 }
 
-unsigned long ksys_mmap_pgoff(unsigned long addr, unsigned long len,
-			      unsigned long prot, unsigned long flags,
-			      unsigned long fd, unsigned long pgoff)
+unsigned long do_mmap(struct file *file, unsigned long addr,
+			unsigned long len, unsigned long prot,
+			unsigned long flags, vma_flags_t vma_flags,
+			unsigned long pgoff, unsigned long *populate,
+			struct list_head *uf)
+{
+	return __do_mmap(file, addr, len, prot,
+			 PROT_READ | PROT_WRITE | PROT_EXEC,
+			 flags, vma_flags, pgoff, populate, uf);
+}
+
+unsigned long mmap_pgoff_with_flags(unsigned long addr, unsigned long len,
+				    unsigned long prot, unsigned long flags,
+				    unsigned long fd, unsigned long pgoff,
+				    vma_flags_t vma_flags)
 {
 	struct file *file = NULL;
 	unsigned long retval;
 
 	if (!(flags & MAP_ANONYMOUS)) {
 		audit_mmap_fd(fd, flags);
-		file = fget(fd);
+		file = fget_raw(fd);
 		if (!file)
 			return -EBADF;
+		if (unlikely(file->f_mode & FMODE_PATH)) {
+			retval = -EBADF;
+			if (unlikely(darwin_mm_active(current->mm)) &&
+			    (file->f_flags & __FMODE_EXEC) &&
+			    S_ISREG(file_inode(file)->i_mode))
+				retval = prot == PROT_NONE ? -EOPNOTSUPP : -EACCES;
+			goto out_fput;
+		}
+#ifdef CONFIG_BINFMT_MACHO
+		if (vma_flags_test(&vma_flags, VMA_MACHO_RESILIENT_CODESIGN_BIT) &&
+		    !S_ISREG(file_inode(file)->i_mode)) {
+			retval = S_ISCHR(file_inode(file)->i_mode) ? -ENODEV : -EINVAL;
+			goto out_fput;
+		}
+#endif
 		if (is_file_hugepages(file)) {
 			len = ALIGN(len, huge_page_size(hstate_file(file)));
 		} else if (unlikely(flags & MAP_HUGETLB)) {
@@ -616,11 +676,18 @@ unsigned long ksys_mmap_pgoff(unsigned long addr, unsigned long len,
 			return PTR_ERR(file);
 	}
 
-	retval = vm_mmap_pgoff(file, addr, len, prot, flags, pgoff);
+	retval = vm_mmap_with_flags(file, addr, len, prot, flags, pgoff, vma_flags);
 out_fput:
 	if (file)
 		fput(file);
 	return retval;
+}
+
+unsigned long ksys_mmap_pgoff(unsigned long addr, unsigned long len,
+			      unsigned long prot, unsigned long flags,
+			      unsigned long fd, unsigned long pgoff)
+{
+	return mmap_pgoff_with_flags(addr, len, prot, flags, fd, pgoff, EMPTY_VMA_FLAGS);
 }
 
 SYSCALL_DEFINE6(mmap_pgoff, unsigned long, addr, unsigned long, len,
@@ -856,11 +923,24 @@ __get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
 
 	if (get_area) {
 		addr = get_area(file, addr, len, pgoff, flags);
-	} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) && !file
-		   && !addr /* no hint */
-		   && IS_ALIGNED(len, PMD_SIZE)) {
+	} else if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) && !file &&
+		   !(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
+		   ((!addr && IS_ALIGNED(len, PMD_SIZE)) ||
+		    (len >= PMD_SIZE &&
+		     unlikely(darwin_mm_active(current->mm))))) {
+		unsigned long thp_hint = addr;
+
+		if (thp_hint && !IS_ALIGNED(thp_hint, PMD_SIZE)) {
+			struct vm_area_struct *prev = vma_lookup(current->mm, thp_hint - 1);
+
+			if (!prev || prev->vm_end != thp_hint) {
+				unsigned long aligned = ALIGN(thp_hint, PMD_SIZE);
+
+				thp_hint = aligned <= TASK_SIZE - len ? aligned : 0;
+			}
+		}
 		/* Ensures that larger anonymous mappings are THP aligned. */
-		addr = thp_get_unmapped_area_vmaflags(file, addr, len,
+		addr = thp_get_unmapped_area_vmaflags(file, thp_hint, len,
 						      pgoff, flags, vma_flags);
 	} else {
 		addr = mm_get_unmapped_area_vmaflags(file, addr, len,
@@ -869,6 +949,10 @@ __get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
 	if (IS_ERR_VALUE(addr))
 		return addr;
 
+	/* Reject both fixed and file-selected mappings below __PAGEZERO. */
+	if (unlikely(darwin_mm_active(current->mm)) &&
+	    addr < current->mm->start_code)
+		return -ENOMEM;
 	if (addr > TASK_SIZE - len)
 		return -ENOMEM;
 	if (offset_in_page(addr))
@@ -1084,14 +1168,23 @@ int do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 
 int vm_munmap(unsigned long start, size_t len)
 {
-	return __vm_munmap(start, len, false);
+	int ret = __vm_munmap(start, len, false);
+
+	if (unlikely(ret == -EACCES && darwin_mm_active(current->mm)))
+		ret = macho_munmap_permanent(start, len);
+	return ret;
 }
 EXPORT_SYMBOL(vm_munmap);
 
 SYSCALL_DEFINE2(munmap, unsigned long, addr, size_t, len)
 {
+	int ret;
+
 	addr = untagged_addr(addr);
-	return __vm_munmap(addr, len, true);
+	ret = __vm_munmap(addr, len, true);
+	if (unlikely(ret == -EACCES && darwin_mm_active(current->mm)))
+		ret = macho_munmap_permanent(addr, len);
+	return ret;
 }
 
 
@@ -1138,6 +1231,13 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
 		mmap_read_unlock(mm);
 		return -EINVAL;
 	}
+#ifdef CONFIG_BINFMT_MACHO
+	/* This emulation would replace the range with an uncapped mapping. */
+	if (vma_test(vma, VMA_MACHO_RESILIENT_CODESIGN_BIT)) {
+		mmap_read_unlock(mm);
+		return -EINVAL;
+	}
+#endif
 
 	prot |= vma_test(vma, VMA_READ_BIT) ? PROT_READ : 0;
 	prot |= vma_test(vma, VMA_WRITE_BIT) ? PROT_WRITE : 0;
@@ -1339,6 +1439,7 @@ destroy:
 	trace_exit_mmap(mm);
 	mmap_write_unlock(mm);
 	vm_unacct_memory(nr_accounted);
+	darwin_mm_exit_mmap(mm);
 }
 
 /*

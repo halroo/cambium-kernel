@@ -87,6 +87,8 @@
 #include <trace/events/ipi.h>
 #undef CREATE_TRACE_POINTS
 
+#include <linux/darwin.h>
+
 #include "sched.h"
 #include "stats.h"
 
@@ -1535,6 +1537,19 @@ void set_load_weight(struct task_struct *p, bool update_load)
 {
 	int prio = p->static_prio - MAX_RT_PRIO;
 	struct load_weight lw;
+
+#ifdef CONFIG_BINFMT_MACHO
+	/* Derive fair share from the live native nice, including later renices. */
+	if (p->policy == SCHED_NORMAL
+#ifdef CONFIG_SCHED_CLASS_EXT
+	    && !task_should_scx(p->policy)
+#endif
+	   ) {
+		prio = min_t(unsigned int,
+			     prio + darwin_sched_effective_fair_penalty(p),
+			     NICE_WIDTH - 1);
+	}
+#endif
 
 	if (task_has_idle_policy(p)) {
 		lw.weight = scale_load(WEIGHT_IDLEPRIO);
@@ -4826,6 +4841,7 @@ late_initcall(sched_core_sysctl_init);
 int sched_fork(u64 clone_flags, struct task_struct *p)
 {
 	__sched_fork(clone_flags, p);
+	darwin_sched_fork(p);
 	/*
 	 * We mark the process as NEW here. This guarantees that
 	 * nobody will actually run it, and a signal or other external
@@ -5310,6 +5326,7 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
 		    struct task_struct *next)
 	__must_hold(__rq_lockp(rq))
 {
+	darwin_cpu_monitor_dispatch(next);
 	kcov_prepare_switch(prev);
 	sched_info_switch(rq, prev, next);
 	perf_event_task_sched_out(prev, next);

@@ -1565,6 +1565,20 @@ static inline struct blk_mq_tags *nvme_queue_tagset(struct nvme_queue *nvmeq)
 	return nvmeq->dev->tagset.tags[nvmeq->qid - 1];
 }
 
+#define NVME_SHARED_TAGS_AQ_DEPTH	4
+
+static inline unsigned int nvme_pci_aq_depth(const struct nvme_dev *dev)
+{
+	if (dev->ctrl.quirks & NVME_QUIRK_SHARED_TAGS)
+		return NVME_SHARED_TAGS_AQ_DEPTH;
+	return NVME_AQ_DEPTH;
+}
+
+static inline unsigned int nvme_pci_aq_blk_mq_depth(const struct nvme_dev *dev)
+{
+	return nvme_pci_aq_depth(dev) - NVME_NR_AEN_COMMANDS;
+}
+
 static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 				   struct io_comp_batch *iob, u16 idx)
 {
@@ -1578,7 +1592,9 @@ static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 	 * aborts.  We don't even bother to allocate a struct request
 	 * for them but rather special case them here.
 	 */
-	if (unlikely(nvme_is_aen_req(nvmeq->qid, command_id))) {
+	if (unlikely(!nvmeq->qid &&
+		     nvme_tag_from_cid(command_id) >=
+		     nvme_pci_aq_blk_mq_depth(nvmeq->dev))) {
 		nvme_complete_async_event(&nvmeq->dev->ctrl,
 				cqe->status, &cqe->result);
 		return;
@@ -1702,7 +1718,7 @@ static void nvme_pci_submit_async_event(struct nvme_ctrl *ctrl)
 	struct nvme_command c = { };
 
 	c.common.opcode = nvme_admin_async_event;
-	c.common.command_id = NVME_AQ_BLK_MQ_DEPTH;
+	c.common.command_id = nvme_pci_aq_blk_mq_depth(dev);
 
 	spin_lock(&nvmeq->sq_lock);
 	nvme_sq_copy_cmd(nvmeq, &c);
@@ -2392,7 +2408,7 @@ static int nvme_pci_configure_admin_queue(struct nvme_dev *dev)
 			"controller reset completed after pcie flr\n");
 	}
 
-	result = nvme_alloc_queue(dev, 0, NVME_AQ_DEPTH);
+	result = nvme_alloc_queue(dev, 0, nvme_pci_aq_depth(dev));
 	if (result)
 		return result;
 
@@ -3263,11 +3279,11 @@ static int nvme_pci_enable(struct nvme_dev *dev)
 
 	/*
 	 * Controllers with the shared tags quirk need the IO queue to be
-	 * big enough so that we get 32 tags for the admin queue
+	 * big enough so that we get enough tags for the admin queue.
 	 */
 	if ((dev->ctrl.quirks & NVME_QUIRK_SHARED_TAGS) &&
-	    (dev->q_depth < (NVME_AQ_DEPTH + 2))) {
-		dev->q_depth = NVME_AQ_DEPTH + 2;
+	    (dev->q_depth < (nvme_pci_aq_depth(dev) + 2))) {
+		dev->q_depth = nvme_pci_aq_depth(dev) + 2;
 		dev_warn(dev->ctrl.device, "IO queue depth clamped to %d\n",
 			 dev->q_depth);
 	}
@@ -3892,6 +3908,9 @@ static void nvme_shutdown(struct pci_dev *pdev)
 {
 	struct nvme_dev *dev = pci_get_drvdata(pdev);
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return;
+
 	nvme_disable_prepare_reset(dev, true);
 }
 
@@ -4305,7 +4324,9 @@ static const struct pci_device_id nvme_id_table[] = {
 				NVME_QUIRK_128_BYTES_SQES |
 				NVME_QUIRK_SHARED_TAGS |
 				NVME_QUIRK_SKIP_CID_GEN |
-				NVME_QUIRK_IDENTIFY_CNS },
+				NVME_QUIRK_IDENTIFY_CNS |
+				NVME_QUIRK_NO_APST |
+				NVME_QUIRK_NO_DEEPEST_PS },
 	{ PCI_DEVICE_CLASS(PCI_CLASS_STORAGE_EXPRESS, 0xffffff) },
 	{ 0, }
 };

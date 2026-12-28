@@ -17,6 +17,7 @@
 #include <linux/suspend.h>
 #include <linux/fs.h>
 #include <linux/iomap.h>
+#include <linux/darwin.h>
 #include <linux/module.h>
 #include <linux/io_uring/cmd.h>
 #include "blk.h"
@@ -679,12 +680,35 @@ static int blkdev_open(struct inode *inode, struct file *filp)
 	ret = bdev_open(bdev, mode, filp->private_data, NULL, filp);
 	if (ret)
 		blkdev_put_no_open(bdev);
+#ifdef CONFIG_BINFMT_MACHO
+	else if ((filp->f_mode & FMODE_WRITE) && !bdev_is_partition(bdev) &&
+		 darwin_mm_active(current->mm))
+		WRITE_ONCE(bdev->bd_disk->macho_written, true);
+#endif
 	return ret;
 }
 
 static int blkdev_release(struct inode *inode, struct file *filp)
 {
+#ifdef CONFIG_BINFMT_MACHO
+	struct block_device *bdev = file_bdev(filp);
+	struct gendisk *rescan_disk = NULL;
+
+	if ((filp->f_mode & FMODE_WRITE) &&
+	    (!bdev_is_partition(bdev) || macho_diskimage_is_gendisk(bdev->bd_disk)) &&
+	    (darwin_mm_active(current->mm) ||
+	     READ_ONCE(bdev->bd_disk->macho_written))) {
+		rescan_disk = bdev->bd_disk;
+		get_device(disk_to_dev(rescan_disk));
+	}
+#endif
 	bdev_release(filp);
+#ifdef CONFIG_BINFMT_MACHO
+	if (rescan_disk) {
+		macho_disk_write_closed(rescan_disk);
+		put_device(disk_to_dev(rescan_disk));
+	}
+#endif
 	return 0;
 }
 

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config APFS_FS
+	tristate "Apple file system support"
+	depends on BLOCK
+	select BUFFER_HEAD
+	select CRC32
+	select ZLIB_INFLATE
+	select NLS
+	help
+	  Read and experimental write support for the Apple File System (APFS)
+	  containers and volumes found on external disks and disk images,
+	  including transparent decompression of decmpfs-compressed files
+	  (zlib, LZVN and LZFSE). Based on linux-apfs-rw by Ernesto A.
+	  Fernández.
+
+	  Volumes are mounted read-only unless the "readwrite" option is
+	  given.
+
+	  If unsure, say N.

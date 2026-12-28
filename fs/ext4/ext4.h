@@ -1230,6 +1230,11 @@ struct ext4_inode_info {
 
 	kprojid_t i_projid;
 
+#ifdef CONFIG_BINFMT_MACHO
+	u32 i_macho_bsd_flags;
+	u32 i_macho_bsd_flags_seq;
+#endif
+
 #ifdef CONFIG_FS_ENCRYPTION
 	struct fscrypt_inode_info *i_crypt_info;
 #endif
@@ -2051,6 +2056,12 @@ enum {
 	EXT4_STATE_FC_FLUSHING_DATA,	/* Fast commit flushing data */
 	EXT4_STATE_ORPHAN_FILE,		/* Inode orphaned in orphan file */
 	EXT4_STATE_FC_REQUEUE,		/* Inode modified during fast commit */
+#ifdef CONFIG_BINFMT_MACHO
+	EXT4_STATE_MACHO_BSD_FLAGS_VALID,	/* i_macho_bsd_flags is cached */
+	EXT4_STATE_MACHO_BSD_FLAGS_PRESENT,	/* trusted.darwin.bsd_flags exists */
+	EXT4_STATE_MACHO_NO_USER_XATTR,		/* no EXT4_INDEX_USER xattrs */
+	EXT4_STATE_MACHO_NO_ANY_XATTR,		/* no xattrs in ibody or file_acl */
+#endif
 };
 
 #define EXT4_INODE_BIT_FNS(name, field, offset)				\
@@ -2087,6 +2098,10 @@ EXT4_INODE_BIT_FNS(state, state_flags, 0)
 static inline void ext4_clear_state_flags(struct ext4_inode_info *ei)
 {
 	(ei)->i_state_flags = 0;
+#ifdef CONFIG_BINFMT_MACHO
+	(ei)->i_macho_bsd_flags = 0;
+	(ei)->i_macho_bsd_flags_seq = 0;
+#endif
 }
 #else
 EXT4_INODE_BIT_FNS(state, flags, 32)
@@ -2094,6 +2109,10 @@ EXT4_INODE_BIT_FNS(state, flags, 32)
 static inline void ext4_clear_state_flags(struct ext4_inode_info *ei)
 {
 	/* We depend on the fact that callers will set i_flags */
+#ifdef CONFIG_BINFMT_MACHO
+	(ei)->i_macho_bsd_flags = 0;
+	(ei)->i_macho_bsd_flags_seq = 0;
+#endif
 }
 #endif
 
@@ -3183,6 +3202,54 @@ extern int  ext4_write_inode(struct inode *, struct writeback_control *);
 extern int  ext4_sync_inode_metadata(struct inode *, struct writeback_control *);
 extern int  ext4_setattr(struct mnt_idmap *, struct dentry *,
 			 struct iattr *);
+#if defined(CONFIG_BINFMT_MACHO) && IS_BUILTIN(CONFIG_EXT4_FS)
+int ext4_darwin_acl_load(struct inode *inode);
+int ext4_darwin_acl_set(struct inode *inode, u32 rights);
+void ext4_macho_invalidate_bsd_flags(struct inode *inode);
+int ext4_macho_get_bsd_flags(struct inode *inode, u32 *flags);
+void ext4_macho_set_nounlink(struct inode *inode, u32 flags);
+int ext4_macho_set_bsd_flags(struct inode *inode, u32 flags);
+struct inode *ext4_macho_lookup_synth_symlink(struct inode *dir,
+					      struct dentry *dentry);
+bool ext4_macho_has_synth_symlinks(struct inode *dir);
+int ext4_macho_emit_synth_symlinks(struct inode *dir, struct dir_context *ctx,
+				   loff_t synth_base, loff_t eof);
+#else
+static inline int ext4_darwin_acl_load(struct inode *inode)
+{
+	return 0;
+}
+static inline int ext4_darwin_acl_set(struct inode *inode, u32 rights)
+{
+	return -EOPNOTSUPP;
+}
+static inline void ext4_macho_invalidate_bsd_flags(struct inode *inode) {}
+static inline int ext4_macho_get_bsd_flags(struct inode *inode, u32 *flags)
+{
+	*flags = 0;
+	return 0;
+}
+static inline void ext4_macho_set_nounlink(struct inode *inode, u32 flags) {}
+static inline int ext4_macho_set_bsd_flags(struct inode *inode, u32 flags)
+{
+	return -EOPNOTSUPP;
+}
+static inline struct inode *ext4_macho_lookup_synth_symlink(struct inode *dir,
+							    struct dentry *dentry)
+{
+	return NULL;
+}
+static inline bool ext4_macho_has_synth_symlinks(struct inode *dir)
+{
+	return false;
+}
+static inline int ext4_macho_emit_synth_symlinks(struct inode *dir,
+						 struct dir_context *ctx,
+						 loff_t synth_base, loff_t eof)
+{
+	return 0;
+}
+#endif
 extern u32  ext4_dio_alignment(struct inode *inode);
 extern int  ext4_getattr(struct mnt_idmap *, const struct path *,
 			 struct kstat *, u32, unsigned int);
@@ -3247,6 +3314,8 @@ extern int ext4_ind_remove_space(handle_t *handle, struct inode *inode,
 
 /* ioctl.c */
 extern long ext4_ioctl(struct file *, unsigned int, unsigned long);
+int ext4_get_fslabel(struct super_block *sb, char *label);
+int ext4_set_fslabel(struct super_block *sb, const char *label);
 extern long ext4_compat_ioctl(struct file *, unsigned int, unsigned long);
 int ext4_fileattr_set(struct mnt_idmap *idmap,
 		      struct dentry *dentry, struct file_kattr *fa);

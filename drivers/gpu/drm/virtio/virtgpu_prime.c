@@ -37,7 +37,8 @@ static int virtgpu_virtio_get_uuid(struct dma_buf *buf,
 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
 	struct virtio_gpu_device *vgdev = obj->dev->dev_private;
 
-	wait_event(vgdev->resp_wq, bo->uuid_state != STATE_INITIALIZING);
+	wait_event(vgdev->resp_wq, bo->uuid_state != STATE_INITIALIZING ||
+		   READ_ONCE(vgdev->vqs_released));
 	if (bo->uuid_state != STATE_OK)
 		return -ENODEV;
 
@@ -144,14 +145,33 @@ struct dma_buf *virtgpu_gem_prime_export(struct drm_gem_object *obj,
 	return buf;
 }
 
+static int virtgpu_dma_buf_entries(struct sg_table *sgt,
+				   struct virtio_gpu_mem_entry **ents,
+				   unsigned int *nents)
+{
+	struct scatterlist *sl;
+	unsigned int i;
+
+	*ents = kvmalloc_objs(struct virtio_gpu_mem_entry, sgt->nents);
+	if (!*ents)
+		return -ENOMEM;
+
+	*nents = sgt->nents;
+	for_each_sgtable_dma_sg(sgt, sl, i) {
+		(*ents)[i].addr = cpu_to_le64(sg_dma_address(sl));
+		(*ents)[i].length = cpu_to_le32(sg_dma_len(sl));
+		(*ents)[i].padding = 0;
+	}
+	return 0;
+}
+
 int virtgpu_dma_buf_import_sgt(struct virtio_gpu_mem_entry **ents,
 			       unsigned int *nents,
 			       struct virtio_gpu_object *bo,
 			       struct dma_buf_attachment *attach)
 {
-	struct scatterlist *sl;
 	struct sg_table *sgt;
-	long i, ret;
+	long ret;
 
 	dma_resv_assert_held(attach->dmabuf->resv);
 
@@ -165,60 +185,85 @@ int virtgpu_dma_buf_import_sgt(struct virtio_gpu_mem_entry **ents,
 	if (IS_ERR(sgt))
 		return PTR_ERR(sgt);
 
-	*ents = kvmalloc_objs(struct virtio_gpu_mem_entry, sgt->nents);
-	if (!(*ents)) {
+	ret = virtgpu_dma_buf_entries(sgt, ents, nents);
+	if (ret) {
 		dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
-		return -ENOMEM;
+		return ret;
 	}
-
-	*nents = sgt->nents;
-	for_each_sgtable_dma_sg(sgt, sl, i) {
-		(*ents)[i].addr = cpu_to_le64(sg_dma_address(sl));
-		(*ents)[i].length = cpu_to_le32(sg_dma_len(sl));
-		(*ents)[i].padding = 0;
-	}
-
 	bo->sgt = sgt;
 	return 0;
 }
 
-static void virtgpu_dma_buf_unmap(struct virtio_gpu_object *bo)
+static void virtgpu_dma_buf_drop_mapping(struct virtio_gpu_object *bo)
 {
 	struct dma_buf_attachment *attach = bo->base.base.import_attach;
 
 	dma_resv_assert_held(attach->dmabuf->resv);
-
-	if (bo->created) {
-		virtio_gpu_detach_object_fenced(bo);
-
-		if (bo->sgt)
-			dma_buf_unmap_attachment(attach, bo->sgt,
-						 DMA_BIDIRECTIONAL);
-
+	if (bo->sgt) {
+		dma_buf_unmap_attachment(attach, bo->sgt, DMA_BIDIRECTIONAL);
 		bo->sgt = NULL;
 	}
+	bo->mapping_invalidated = false;
+}
+
+int virtgpu_dma_buf_unmap(struct virtio_gpu_object *bo)
+{
+	int ret;
+
+	dma_resv_assert_held(bo->base.base.resv);
+	if (bo->created && bo->attached) {
+		ret = virtio_gpu_detach_object_fenced(bo);
+		if (ret) {
+			/* The device may still own these addresses. Block reuse. */
+			bo->mapping_invalidated = true;
+			return ret;
+		}
+	}
+	virtgpu_dma_buf_drop_mapping(bo);
+	return 0;
+}
+
+void virtgpu_dma_buf_reset_mapping(struct virtio_gpu_object *bo)
+{
+	dma_resv_lock(bo->base.base.resv, NULL);
+	bo->attached = false;
+	bo->created = false;
+	if (bo->mapping_invalidated)
+		virtgpu_dma_buf_drop_mapping(bo);
+	dma_resv_unlock(bo->base.base.resv);
+}
+
+/* Once the host no longer owns the backing, release the attachment. */
+void virtgpu_dma_buf_release(struct virtio_gpu_object *bo)
+{
+	struct dma_buf_attachment *attach = bo->base.base.import_attach;
+	struct dma_buf *dmabuf = attach->dmabuf;
+
+	dma_resv_lock(dmabuf->resv, NULL);
+	virtgpu_dma_buf_drop_mapping(bo);
+	dma_resv_unlock(dmabuf->resv);
+	dma_buf_detach(dmabuf, attach);
+	bo->base.base.import_attach = NULL;
+	dma_buf_put(dmabuf);
 }
 
 static void virtgpu_dma_buf_free_obj(struct drm_gem_object *obj)
 {
 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
 	struct virtio_gpu_device *vgdev = obj->dev->dev_private;
-	struct dma_buf_attachment *attach = obj->import_attach;
+	int ret;
 
-	if (drm_gem_is_imported(obj)) {
-		struct dma_buf *dmabuf = attach->dmabuf;
-
-		dma_resv_lock(dmabuf->resv, NULL);
-		virtgpu_dma_buf_unmap(bo);
-		dma_resv_unlock(dmabuf->resv);
-
-		dma_buf_detach(dmabuf, attach);
-		dma_buf_put(dmabuf);
-	}
-
+	virtio_gpu_remove_from_restore_list(bo);
 	if (bo->created) {
-		virtio_gpu_remove_from_restore_list(bo);
-		virtio_gpu_cmd_unref_resource(vgdev, bo, false);
+		dma_resv_lock(obj->resv, NULL);
+		ret = virtgpu_dma_buf_unmap(bo);
+		dma_resv_unlock(obj->resv);
+		if (ret) {
+			virtio_gpu_defer_unref(bo);
+			return;
+		}
+		virtgpu_dma_buf_release(bo);
+		virtio_gpu_cmd_unref_resource(vgdev, bo);
 		virtio_gpu_notify(vgdev);
 		return;
 	}
@@ -257,8 +302,9 @@ static int virtgpu_dma_buf_init_obj(struct drm_device *dev,
 	params.blob_flags = VIRTGPU_BLOB_FLAG_USE_SHAREABLE;
 	params.size = attach->dmabuf->size;
 
-	virtio_gpu_cmd_resource_create_blob(vgdev, bo, &params,
-					    ents, nents);
+	ret = virtio_gpu_cmd_resource_create_blob(vgdev, bo, &params, ents, nents);
+	if (ret)
+		goto err_import;
 	bo->guest_blob = true;
 
 	dma_buf_unpin(attach);
@@ -284,31 +330,29 @@ err_pin:
 int virtgpu_dma_buf_obj_resubmit(struct virtio_gpu_device *vgdev,
 				 struct virtio_gpu_object *bo)
 {
+	struct dma_buf_attachment *attach = bo->base.base.import_attach;
+	struct dma_resv *resv = attach->dmabuf->resv;
 	struct virtio_gpu_mem_entry *ents;
-	struct scatterlist *sl;
-	int i;
+	unsigned int nents;
+	int ret;
 
-	if (!bo->sgt) {
-		DRM_ERROR("no sgt bound to virtio_gpu_object\n");
-		return -ENOMEM;
-	}
+	/* The exporter may have invalidated an unpinned scanout mapping. */
+	dma_resv_lock(resv, NULL);
+	ret = dma_buf_pin(attach);
+	if (ret)
+		goto unlock;
 
-	ents = kvmalloc_objs(struct virtio_gpu_mem_entry, bo->sgt->nents);
-	if (!ents) {
-		DRM_ERROR("failed to allocate ent list\n");
-		return -ENOMEM;
-	}
-
-	for_each_sgtable_dma_sg(bo->sgt, sl, i) {
-		ents[i].addr = cpu_to_le64(sg_dma_address(sl));
-		ents[i].length = cpu_to_le32(sg_dma_len(sl));
-		ents[i].padding = 0;
-	}
-
-	virtio_gpu_cmd_resource_create_blob(vgdev, bo, &bo->params,
-					    ents, bo->sgt->nents);
-
-	return 0;
+	if (bo->sgt)
+		ret = virtgpu_dma_buf_entries(bo->sgt, &ents, &nents);
+	else
+		ret = virtgpu_dma_buf_import_sgt(&ents, &nents, bo, attach);
+	if (!ret)
+		ret = virtio_gpu_cmd_resource_create_blob(vgdev, bo, &bo->params,
+						    ents, nents);
+	dma_buf_unpin(attach);
+unlock:
+	dma_resv_unlock(resv);
+	return ret;
 }
 
 static const struct drm_gem_object_funcs virtgpu_gem_dma_buf_funcs = {
@@ -319,8 +363,10 @@ static void virtgpu_dma_buf_move_notify(struct dma_buf_attachment *attach)
 {
 	struct drm_gem_object *obj = attach->importer_priv;
 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	int ret = virtgpu_dma_buf_unmap(bo);
 
-	virtgpu_dma_buf_unmap(bo);
+	if (ret)
+		drm_err_ratelimited(obj->dev, "cannot retire imported DMA mapping: %d\n", ret);
 }
 
 static const struct dma_buf_attach_ops virtgpu_dma_buf_attach_ops = {
@@ -366,6 +412,7 @@ struct drm_gem_object *virtgpu_gem_prime_import(struct drm_device *dev,
 	attach = dma_buf_dynamic_attach(buf, dev->dev,
 					&virtgpu_dma_buf_attach_ops, obj);
 	if (IS_ERR(attach)) {
+		drm_gem_private_object_fini(obj);
 		kfree(bo);
 		return ERR_CAST(attach);
 	}

@@ -593,6 +593,9 @@ struct ptdesc {
 #ifdef CONFIG_HUGETLB_PMD_PAGE_TABLE_SHARING
 		atomic_t pt_share_count;
 #endif
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+		atomic_t pt_macho_borrowers;
+#endif
 	};
 
 	union {
@@ -1172,6 +1175,8 @@ typedef struct {
 
 struct kioctx_table;
 struct iommu_mm_data;
+struct darwin_mm;
+
 struct mm_struct {
 	struct {
 		/*
@@ -1315,6 +1320,9 @@ struct mm_struct {
 		struct percpu_counter rss_stat[NR_MM_COUNTERS];
 
 		struct linux_binfmt *binfmt;
+#ifdef CONFIG_BINFMT_MACHO
+		struct darwin_mm *darwin;
+#endif
 
 		/* Architecture-specific MM context */
 		mm_context_t context;
@@ -1518,6 +1526,12 @@ static inline void lru_gen_use_mm(struct mm_struct *mm)
 	WRITE_ONCE(mm->lru_gen.bitmap, -1);
 }
 
+static inline void lru_gen_use_mm_if_idle(struct mm_struct *mm)
+{
+	if (unlikely(!READ_ONCE(mm->lru_gen.bitmap)))
+		lru_gen_use_mm(mm);
+}
+
 #else /* !CONFIG_LRU_GEN_WALKS_MMU */
 
 static inline void lru_gen_add_mm(struct mm_struct *mm)
@@ -1537,6 +1551,10 @@ static inline void lru_gen_init_mm(struct mm_struct *mm)
 }
 
 static inline void lru_gen_use_mm(struct mm_struct *mm)
+{
+}
+
+static inline void lru_gen_use_mm_if_idle(struct mm_struct *mm)
 {
 }
 

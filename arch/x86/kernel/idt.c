@@ -180,10 +180,25 @@ static struct desc_ptr idt_descr __ro_after_init = {
 	.address	= (unsigned long) idt_table,
 };
 
+/*
+ * Darwin x86_64 userspace reads the current CPU number from the low 12 bits
+ * of the IDT limit returned by SIDT; XNU loads a limit of 0x1000 + cpu number.
+ * Interrupt vectors never index past the 4 KiB table, so the larger limit does
+ * not change delivery. Linux code does not interpret the limit.
+ */
+static void load_cpu_idt(unsigned int cpu)
+{
+	struct desc_ptr desc = idt_descr;
+
+	if (IS_ENABLED(CONFIG_X86_64))
+		desc.size = IDT_TABLE_SIZE + (cpu & 0xfff);
+	load_idt(&desc);
+}
+
 void load_current_idt(void)
 {
 	lockdep_assert_irqs_disabled();
-	load_idt(&idt_descr);
+	load_cpu_idt(smp_processor_id());
 }
 
 #ifdef CONFIG_X86_F00F_BUG
@@ -316,7 +331,7 @@ void __init idt_setup_apic_and_irq_gates(void)
 #endif
 	/* Map IDT into CPU entry area and reload it. */
 	idt_map_in_cea();
-	load_idt(&idt_descr);
+	load_cpu_idt(raw_smp_processor_id());
 
 	/* Make the IDT table read only */
 	set_memory_ro((unsigned long)&idt_table, 1);

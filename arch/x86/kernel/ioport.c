@@ -76,6 +76,8 @@ long ksys_ioperm(unsigned long from, unsigned long num, int turn_on)
 
 	if ((from + num <= from) || (from + num > IO_BITMAP_BITS))
 		return -EINVAL;
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) && turn_on)
+		return -EPERM;
 	if (turn_on && (!capable(CAP_SYS_RAWIO) ||
 			security_locked_down(LOCKDOWN_IOPORT)))
 		return -EPERM;
@@ -192,6 +194,8 @@ SYSCALL_DEFINE1(iopl, unsigned int, level)
 
 	/* Trying to gain more privileges? */
 	if (level > old) {
+		if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+			return -EPERM;
 		if (!capable(CAP_SYS_RAWIO) ||
 		    security_locked_down(LOCKDOWN_IOPORT))
 			return -EPERM;

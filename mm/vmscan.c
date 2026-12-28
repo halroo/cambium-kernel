@@ -21,6 +21,7 @@
 #include <linux/pagemap.h>
 #include <linux/init.h>
 #include <linux/highmem.h>
+#include <linux/darwin.h>
 #include <linux/vmpressure.h>
 #include <linux/vmstat.h>
 #include <linux/file.h>
@@ -3750,6 +3751,30 @@ restart:
 			continue;
 		}
 
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+		if (pmd_is_macho_shared_borrow_addr(args->mm, addr, val)) {
+			if (pmd_young(val)) {
+				struct mm_struct *submap =
+					darwin_mm_shared_submap_mm(args->mm);
+
+				if (submap)
+					lru_gen_use_mm_if_idle(submap);
+			}
+			walk->mm_stats[MM_LEAF_TOTAL]++;
+			continue;
+		}
+		if (unlikely(darwin_mm_is_shared_submap(args->mm))) {
+			if (!macho_shared_pmd_has_borrowers(val)) {
+				walk->mm_stats[MM_LEAF_TOTAL]++;
+				continue;
+			}
+			walk->mm_stats[MM_NONLEAF_FOUND]++;
+			if (walk_pte_range(pmd + i, addr, next, args))
+				walk->mm_stats[MM_NONLEAF_ADDED]++;
+			continue;
+		}
+#endif
+
 		if (pmd_trans_huge(val)) {
 			struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
 			unsigned long pfn = get_pmd_pfn(val, vma, addr, pgdat);
@@ -6776,6 +6801,21 @@ out:
 	return false;
 }
 
+static bool pressure_global_reclaim(int order, gfp_t gfp, const nodemask_t *nodemask)
+{
+	if (!IS_ENABLED(CONFIG_BINFMT_MACHO) || order || gfp_zone(gfp) < ZONE_NORMAL ||
+	    (gfp & __GFP_THISNODE))
+		return false;
+	if (nodemask && !nodes_subset(node_states[N_MEMORY], *nodemask))
+		return false;
+	if (cpusets_enabled()) {
+		nodemask_t allowed = cpuset_mems_allowed(current);
+
+		return nodes_subset(node_states[N_MEMORY], allowed);
+	}
+	return true;
+}
+
 unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 				gfp_t gfp_mask, const nodemask_t *nodemask)
 {
@@ -6815,6 +6855,8 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 
 	trace_mm_vmscan_direct_reclaim_end(nr_reclaimed, NULL);
 	set_task_reclaim_state(current, NULL);
+	if (pressure_global_reclaim(order, gfp_mask, nodemask))
+		macho_pressure_reclaim(sc.nr_reclaimed < sc.nr_to_reclaim);
 
 	return nr_reclaimed;
 }
@@ -7182,6 +7224,8 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int highest_zoneidx)
 
 	trace_mm_vmscan_balance_pgdat_begin(pgdat->node_id, order,
 					    highest_zoneidx);
+	if (!order && highest_zoneidx >= ZONE_NORMAL)
+		macho_pressure_reclaim(false);
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	psi_memstall_enter(&pflags);
 	__fs_reclaim_acquire(_THIS_IP_);
@@ -7377,6 +7421,8 @@ out:
 
 	trace_mm_vmscan_balance_pgdat_end(pgdat->node_id, sc.order,
 					  highest_zoneidx, sc.nr_reclaimed);
+	if (!order && highest_zoneidx >= ZONE_NORMAL)
+		macho_pressure_reclaim(false);
 
 	/*
 	 * Return the order kswapd stopped reclaiming at as

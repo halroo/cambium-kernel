@@ -10,6 +10,7 @@
 #include <linux/mm.h>
 #include <linux/sched/task.h>
 #include <linux/fs.h>
+#include <linux/darwin.h>
 #include <linux/filelock.h>
 #include <linux/file.h>
 #include <linux/capability.h>
@@ -36,7 +37,7 @@
 
 #define SETFL_MASK (O_APPEND | O_NONBLOCK | O_NDELAY | O_DIRECT | O_NOATIME)
 
-static int setfl(int fd, struct file * filp, unsigned int arg)
+int setfl(int fd, struct file *filp, unsigned int arg, unsigned int mask)
 {
 	struct inode * inode = file_inode(filp);
 	int error = 0;
@@ -48,8 +49,16 @@ static int setfl(int fd, struct file * filp, unsigned int arg)
 	if (((arg ^ filp->f_flags) & O_APPEND) && IS_APPEND(inode))
 		return -EPERM;
 
+	if ((filp->f_mode & FMODE_WRITE) && (mask & O_APPEND) &&
+	    ((arg ^ filp->f_flags) & O_APPEND)) {
+		error = darwin_acl_permission(file_mnt_idmap(filp), inode,
+					      MAY_WRITE | ((arg & O_APPEND) ? MAY_APPEND : 0));
+		if (error)
+			return error;
+	}
+
 	/* O_NOATIME can only be set by the owner or superuser */
-	if ((arg & O_NOATIME) && !(filp->f_flags & O_NOATIME))
+	if ((mask & arg & O_NOATIME) && !(filp->f_flags & O_NOATIME))
 		if (!inode_owner_or_capable(file_mnt_idmap(filp), inode))
 			return -EPERM;
 
@@ -60,19 +69,24 @@ static int setfl(int fd, struct file * filp, unsigned int arg)
 
 	/* Pipe packetized mode is controlled by O_DIRECT flag */
 	if (!S_ISFIFO(inode->i_mode) &&
-	    (arg & O_DIRECT) &&
+	    (mask & arg & O_DIRECT) &&
 	    !(filp->f_mode & FMODE_CAN_ODIRECT))
 		return -EINVAL;
 
-	if (filp->f_op->check_flags)
-		error = filp->f_op->check_flags(arg);
+	if (filp->f_op->check_flags) {
+		unsigned int checked = arg;
+
+		if (mask != (SETFL_MASK | FASYNC))
+			checked |= READ_ONCE(filp->f_flags) & ~mask;
+		error = filp->f_op->check_flags(checked);
+	}
 	if (error)
 		return error;
 
 	/*
 	 * ->fasync() is responsible for setting the FASYNC bit.
 	 */
-	if (((arg ^ filp->f_flags) & FASYNC) && filp->f_op->fasync) {
+	if (((arg ^ filp->f_flags) & mask & FASYNC) && filp->f_op->fasync) {
 		error = filp->f_op->fasync(fd, filp, (arg & FASYNC) != 0);
 		if (error < 0)
 			goto out;
@@ -80,7 +94,8 @@ static int setfl(int fd, struct file * filp, unsigned int arg)
 			error = 0;
 	}
 	spin_lock(&filp->f_lock);
-	filp->f_flags = (arg & SETFL_MASK) | (filp->f_flags & ~SETFL_MASK);
+	mask &= SETFL_MASK;
+	filp->f_flags = (arg & mask) | (filp->f_flags & ~mask);
 	filp->f_iocb_flags = iocb_flags(filp);
 	spin_unlock(&filp->f_lock);
 
@@ -444,8 +459,8 @@ static int f_owner_sig(struct file *filp, int signum, bool setsig)
 	return ret;
 }
 
-static long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
-		struct file *filp)
+long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
+	      struct file *filp, u32 guard_flags)
 {
 	void __user *argp = (void __user *)arg;
 	struct delegation deleg;
@@ -458,10 +473,10 @@ static long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
 		err = f_created_query(filp);
 		break;
 	case F_DUPFD:
-		err = f_dupfd(argi, filp, 0);
-		break;
 	case F_DUPFD_CLOEXEC:
-		err = f_dupfd(argi, filp, O_CLOEXEC);
+		if (guard_flags & DARWIN_GUARD_DUP)
+			return -EPERM;
+		err = f_dupfd(argi, filp, cmd == F_DUPFD_CLOEXEC ? O_CLOEXEC : 0);
 		break;
 	case F_DUPFD_QUERY:
 		err = f_dupfd_query(argi, filp);
@@ -470,14 +485,13 @@ static long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
 		err = get_close_on_exec(fd) ? FD_CLOEXEC : 0;
 		break;
 	case F_SETFD:
-		err = 0;
-		set_close_on_exec(fd, argi & FD_CLOEXEC);
+		err = set_close_on_exec(fd, argi & FD_CLOEXEC);
 		break;
 	case F_GETFL:
 		err = filp->f_flags;
 		break;
 	case F_SETFL:
-		err = setfl(fd, filp, argi);
+		err = setfl(fd, filp, argi, SETFL_MASK | FASYNC);
 		break;
 #if BITS_PER_LONG != 32
 	/* 32-bit arches must use fcntl64() */
@@ -589,7 +603,9 @@ static int check_fcntl_cmd(unsigned cmd)
 
 SYSCALL_DEFINE3(fcntl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)
 {	
-	CLASS(fd_raw, f)(fd);
+	struct darwin_fd_guard fd_guard = {};
+	bool duplicate = cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC;
+	CLASS(fd_raw_guard, f)(fd, duplicate ? &fd_guard : NULL);
 	long err;
 
 	if (fd_empty(f))
@@ -602,7 +618,7 @@ SYSCALL_DEFINE3(fcntl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)
 
 	err = security_file_fcntl(fd_file(f), cmd, arg);
 	if (!err)
-		err = do_fcntl(fd, cmd, arg, fd_file(f));
+		err = do_fcntl(fd, cmd, arg, fd_file(f), fd_guard.flags);
 
 	return err;
 }
@@ -612,7 +628,9 @@ SYSCALL_DEFINE3(fcntl64, unsigned int, fd, unsigned int, cmd,
 		unsigned long, arg)
 {	
 	void __user *argp = (void __user *)arg;
-	CLASS(fd_raw, f)(fd);
+	struct darwin_fd_guard fd_guard = {};
+	bool duplicate = cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC;
+	CLASS(fd_raw_guard, f)(fd, duplicate ? &fd_guard : NULL);
 	struct flock64 flock;
 	long err;
 
@@ -648,7 +666,7 @@ SYSCALL_DEFINE3(fcntl64, unsigned int, fd, unsigned int, cmd,
 		err = fcntl_setlk64(fd, fd_file(f), cmd, &flock);
 		break;
 	default:
-		err = do_fcntl(fd, cmd, arg, fd_file(f));
+		err = do_fcntl(fd, cmd, arg, fd_file(f), fd_guard.flags);
 		break;
 	}
 	return err;
@@ -746,7 +764,9 @@ static int fixup_compat_flock(struct flock *flock)
 static long do_compat_fcntl64(unsigned int fd, unsigned int cmd,
 			     compat_ulong_t arg)
 {
-	CLASS(fd_raw, f)(fd);
+	struct darwin_fd_guard fd_guard = {};
+	bool duplicate = cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC;
+	CLASS(fd_raw_guard, f)(fd, duplicate ? &fd_guard : NULL);
 	struct flock flock;
 	long err;
 
@@ -800,7 +820,7 @@ static long do_compat_fcntl64(unsigned int fd, unsigned int cmd,
 		err = fcntl_setlk(fd, fd_file(f), convert_fcntl_cmd(cmd), &flock);
 		break;
 	default:
-		err = do_fcntl(fd, cmd, arg, fd_file(f));
+		err = do_fcntl(fd, cmd, arg, fd_file(f), fd_guard.flags);
 		break;
 	}
 	return err;
@@ -846,7 +866,7 @@ static inline int sigio_perm(struct task_struct *p,
 	int ret;
 
 	rcu_read_lock();
-	cred = __task_cred(p);
+	cred = darwin_task_cred_rcu(p);
 	ret = ((uid_eq(fown->euid, GLOBAL_ROOT_UID) ||
 		uid_eq(fown->euid, cred->suid) || uid_eq(fown->euid, cred->uid) ||
 		uid_eq(fown->uid,  cred->suid) || uid_eq(fown->uid,  cred->uid)) &&

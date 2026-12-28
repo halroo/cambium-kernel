@@ -355,6 +355,40 @@ int drm_open_helper(struct file *filp, struct drm_minor *minor)
 }
 
 /**
+ * drm_file_render_device - get the device of an open render node
+ * @file: referenced file to identify
+ *
+ * Verify that @file is registered as a render client. A device number
+ * alone does not prove that the file was opened by the DRM core.
+ *
+ * Returns the device, valid while the caller holds @file, or an ERR_PTR.
+ */
+struct drm_device *drm_file_render_device(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	struct drm_device *dev = ERR_PTR(-ENODEV);
+	struct drm_minor *minor;
+	struct drm_file *priv;
+
+	if (!S_ISCHR(inode->i_mode) || imajor(inode) != DRM_MAJOR)
+		return ERR_PTR(-ENOTTY);
+	minor = drm_minor_acquire(&drm_minors_xa, iminor(inode));
+	if (IS_ERR(minor))
+		return ERR_CAST(minor);
+	if (minor->type == DRM_MINOR_RENDER) {
+		guard(mutex)(&minor->dev->filelist_mutex);
+		list_for_each_entry(priv, &minor->dev->filelist, lhead) {
+			if (priv->filp == file && priv->minor == minor) {
+				dev = minor->dev;
+				break;
+			}
+		}
+	}
+	drm_minor_release(minor);
+	return dev;
+}
+
+/**
  * drm_open - open method for DRM file
  * @inode: device inode
  * @filp: file pointer.

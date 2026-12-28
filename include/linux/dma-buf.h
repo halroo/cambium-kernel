@@ -277,6 +277,17 @@ struct dma_buf_ops {
 
 	int (*vmap)(struct dma_buf *dmabuf, struct iosys_map *map);
 	void (*vunmap)(struct dma_buf *dmabuf, struct iosys_map *map);
+
+	/**
+	 * @cpu_cached_sysmem:
+	 *
+	 * All buffers exported with these ops are backed exclusively by
+	 * normal, CPU-cacheable system RAM throughout their lifetime.
+	 * Importers may use this to select a snooping device mapping.
+	 * This does not imply device coherency or replace CPU access
+	 * synchronization. Leave clear if the backing can vary.
+	 */
+	bool cpu_cached_sysmem;
 };
 
 /**
@@ -569,6 +580,7 @@ struct dma_buf *dma_buf_export(const struct dma_buf_export_info *exp_info);
 int dma_buf_fd(struct dma_buf *dmabuf, int flags);
 void dma_buf_fd_install(struct dma_buf *dmabuf, int fd);
 struct dma_buf *dma_buf_get(int fd);
+struct dma_buf *dma_buf_from_file(struct file *file);
 void dma_buf_put(struct dma_buf *dmabuf);
 
 struct sg_table *dma_buf_map_attachment(struct dma_buf_attachment *,

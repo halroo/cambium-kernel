@@ -34,6 +34,7 @@
 #include <linux/fb.h>
 
 struct pci_dev;
+struct notifier_block;
 
 /**
  * enum vga_switcheroo_handler_flags_t - handler flags bitmask
@@ -161,6 +162,13 @@ void vga_switcheroo_client_fb_set(struct pci_dev *dev,
 
 int vga_switcheroo_register_handler(const struct vga_switcheroo_handler *handler,
 				    enum vga_switcheroo_handler_flags_t handler_flags);
+int vga_switcheroo_register_panel_mux(const struct vga_switcheroo_handler *handler,
+				    enum vga_switcheroo_handler_flags_t flags,
+				    int (*read_owner)(void));
+void vga_switcheroo_refresh_panel_route(void);
+int vga_switcheroo_panel_route(struct pci_dev *pdev);
+void vga_switcheroo_register_panel_notifier(struct notifier_block *nb);
+void vga_switcheroo_unregister_panel_notifier(struct notifier_block *nb);
 void vga_switcheroo_unregister_handler(void);
 enum vga_switcheroo_handler_flags_t vga_switcheroo_handler_flags(void);
 int vga_switcheroo_lock_ddc(struct pci_dev *pdev);
@@ -184,6 +192,15 @@ static inline int vga_switcheroo_register_handler(const struct vga_switcheroo_ha
 static inline int vga_switcheroo_register_audio_client(struct pci_dev *pdev,
 	const struct vga_switcheroo_client_ops *ops,
 	struct pci_dev *vga_dev) { return 0; }
+static inline int vga_switcheroo_register_panel_mux(const struct vga_switcheroo_handler *handler,
+		enum vga_switcheroo_handler_flags_t flags, int (*read_owner)(void))
+{
+	return vga_switcheroo_register_handler(handler, flags);
+}
+static inline void vga_switcheroo_refresh_panel_route(void) {}
+static inline int vga_switcheroo_panel_route(struct pci_dev *pdev) { return -ENODEV; }
+static inline void vga_switcheroo_register_panel_notifier(struct notifier_block *nb) {}
+static inline void vga_switcheroo_unregister_panel_notifier(struct notifier_block *nb) {}
 static inline void vga_switcheroo_unregister_handler(void) {}
 static inline enum vga_switcheroo_handler_flags_t vga_switcheroo_handler_flags(void) { return 0; }
 static inline int vga_switcheroo_lock_ddc(struct pci_dev *pdev) { return -ENODEV; }

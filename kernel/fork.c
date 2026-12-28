@@ -12,6 +12,7 @@
  * management can be a bitch. See 'mm/memory.c': 'copy_page_range()'
  */
 
+#include <linux/darwin.h>
 #include <linux/anon_inodes.h>
 #include <linux/slab.h>
 #include <linux/sched/autogroup.h>
@@ -144,6 +145,13 @@ unsigned long total_forks;	/* Handle normal Linux uptimes. */
 int nr_threads;			/* The idle threads do not count.. */
 
 static int max_threads __read_mostly;		/* tunable limit on nr_threads */
+
+#ifdef CONFIG_BINFMT_MACHO
+int fork_max_threads(void)
+{
+	return READ_ONCE(max_threads);
+}
+#endif
 
 #define NAMED_ARRAY_INDEX(x)	[x] = __stringify(x)
 
@@ -559,6 +567,7 @@ void free_task(struct task_struct *tsk)
 		free_kthread_struct(tsk);
 	bpf_task_storage_free(tsk);
 	put_task_exec_state(rcu_access_pointer(tsk->exec_state));
+	darwin_task_free(tsk);
 	free_task_struct(tsk);
 }
 EXPORT_SYMBOL(free_task);
@@ -739,6 +748,7 @@ void __mmdrop(struct mm_struct *mm)
 	mm_pasid_drop(mm);
 	mm_destroy_cid(mm);
 	percpu_counter_destroy_many(mm->rss_stat, NR_MM_COUNTERS);
+	darwin_mm_free(mm);
 
 	free_mm(mm);
 }
@@ -764,6 +774,7 @@ static inline void free_signal_struct(struct signal_struct *sig)
 {
 	taskstats_tgid_free(sig);
 	sched_autogroup_exit(sig);
+	darwin_fork_free_signal(sig);
 	/*
 	 * __mmdrop is not safe to call from softirq context on x86 due to
 	 * pgd_dtor so postpone it to the async context
@@ -925,6 +936,7 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 		return NULL;
 
 	err = arch_dup_task_struct(tsk, orig);
+	darwin_task_init(tsk);
 	if (err)
 		goto free_tsk;
 
@@ -1118,6 +1130,7 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p)
 	mm_init_uprobes_state(mm);
 	hugetlb_count_init(mm);
 	futex_mm_init(mm);
+	darwin_mm_init(mm);
 
 	mm_flags_clear_all(mm);
 	if (current->mm) {
@@ -1187,6 +1200,7 @@ static inline void __mmput(struct mm_struct *mm)
 {
 	VM_BUG_ON(atomic_read(&mm->mm_users));
 
+	darwin_mm_put(mm);
 	uprobe_clear_state(mm);
 	exit_aio(mm);
 	ksm_exit(mm);
@@ -1479,6 +1493,7 @@ static int wait_for_vfork_done(struct task_struct *child,
 static void mm_release(struct task_struct *tsk, struct mm_struct *mm)
 {
 	uprobe_free_utask(tsk);
+	darwin_fork_mm_release(tsk, mm);
 
 	/* Get rid of any cached register state */
 	deactivate_mm(tsk, mm);
@@ -1511,6 +1526,7 @@ static void mm_release(struct task_struct *tsk, struct mm_struct *mm)
 
 void mm_exit_exec_release(struct task_struct *tsk, struct mm_struct *mm)
 {
+	darwin_fork_mm_exit_exec_release(tsk);
 	futex_exit_exec_release(tsk);
 	mm_release(tsk, mm);
 }
@@ -1548,6 +1564,12 @@ static struct mm_struct *dup_mm(struct task_struct *tsk,
 		goto fail_uprobe;
 	}
 
+	err = darwin_mm_dup(mm, oldmm);
+	if (err) {
+		mmap_write_unlock(oldmm);
+		goto free_pt;
+	}
+
 	err = dup_mmap(mm, oldmm);
 	if (err)
 		goto free_pt;
@@ -1574,8 +1596,9 @@ fail_nomem:
 	return NULL;
 }
 
-static int copy_mm(u64 clone_flags, struct task_struct *tsk)
+static int copy_mm(const struct kernel_clone_args *args, struct task_struct *tsk)
 {
+	u64 clone_flags = args->flags;
 	struct mm_struct *mm, *oldmm;
 
 	tsk->min_flt = tsk->maj_flt = 0;
@@ -1604,6 +1627,13 @@ static int copy_mm(u64 clone_flags, struct task_struct *tsk)
 		mm = dup_mm(tsk, current->mm);
 		if (!mm)
 			return -ENOMEM;
+	}
+
+	{
+		int err = darwin_fork_copy_mm(args, oldmm, mm);
+
+		if (err)
+			return err;
 	}
 
 	tsk->mm = mm;
@@ -1675,9 +1705,9 @@ static int copy_fs(u64 clone_flags, struct task_struct *tsk,
 	return 0;
 }
 
-static int copy_files(u64 clone_flags, struct task_struct *tsk,
-		      int no_files)
+static int copy_files(const struct kernel_clone_args *args, struct task_struct *tsk)
 {
+	u64 clone_flags = args->flags;
 	struct files_struct *oldf, *newf;
 
 	/*
@@ -1687,8 +1717,16 @@ static int copy_files(u64 clone_flags, struct task_struct *tsk,
 	if (!oldf)
 		return 0;
 
-	if (no_files) {
+	if (args->no_files) {
 		tsk->files = NULL;
+		return 0;
+	}
+
+	if (args->empty_files) {
+		newf = alloc_empty_files();
+		if (IS_ERR(newf))
+			return PTR_ERR(newf);
+		tsk->files = newf;
 		return 0;
 	}
 
@@ -1698,7 +1736,7 @@ static int copy_files(u64 clone_flags, struct task_struct *tsk,
 		return 0;
 	}
 
-	newf = dup_fd(oldf, NULL);
+	newf = dup_fd(oldf, NULL, true);
 	if (IS_ERR(newf))
 		return PTR_ERR(newf);
 
@@ -1759,8 +1797,10 @@ static int copy_signal(u64 clone_flags, struct task_struct *tsk)
 {
 	struct signal_struct *sig;
 
-	if (clone_flags & CLONE_THREAD)
+	if (clone_flags & CLONE_THREAD) {
+		darwin_cred_fork(tsk, true);
 		return 0;
+	}
 
 	sig = kmem_cache_zalloc(signal_cachep, GFP_KERNEL);
 	tsk->signal = sig;
@@ -1795,6 +1835,12 @@ static int copy_signal(u64 clone_flags, struct task_struct *tsk)
 
 	posix_cpu_timers_init_group(sig);
 
+	if (darwin_fork_copy_signal(sig)) {
+		kmem_cache_free(signal_cachep, sig);
+		tsk->signal = NULL;
+		return -ENOMEM;
+	}
+
 	tty_audit_fork(sig);
 	sched_autogroup_fork(sig);
 
@@ -1807,6 +1853,7 @@ static int copy_signal(u64 clone_flags, struct task_struct *tsk)
 
 	mutex_init(&sig->cred_guard_mutex);
 	init_rwsem(&sig->exec_update_lock);
+	darwin_cred_fork(tsk, false);
 
 	return 0;
 }
@@ -2104,7 +2151,7 @@ __latent_entropy struct task_struct *copy_process(
 			return ERR_PTR(-EINVAL);
 	}
 
-	if ((clone_flags & CLONE_PARENT) && current->signal->autoreap)
+	if ((clone_flags & CLONE_PARENT) && READ_ONCE(current->signal->autoreap))
 		return ERR_PTR(-EINVAL);
 
 	if (clone_flags & CLONE_NNP) {
@@ -2157,6 +2204,9 @@ __latent_entropy struct task_struct *copy_process(
 	 * free the parent's ret_stack.
 	 */
 	ftrace_graph_init_task(p);
+	retval = darwin_fork_copy_process_init(clone_flags, p, args);
+	if (retval)
+		goto bad_fork_free;
 	retval = copy_exec_state(clone_flags, p);
 	if (retval)
 		goto bad_fork_free;
@@ -2302,6 +2352,10 @@ __latent_entropy struct task_struct *copy_process(
 	if (retval)
 		goto bad_fork_cleanup_policy;
 
+	retval = darwin_fork_copy_process_sched(p, args);
+	if (retval)
+		goto bad_fork_sched_cancel_fork;
+
 	retval = perf_event_init_task(p, clone_flags);
 	if (retval)
 		goto bad_fork_sched_cancel_fork;
@@ -2316,7 +2370,7 @@ __latent_entropy struct task_struct *copy_process(
 	retval = copy_semundo(clone_flags, p);
 	if (retval)
 		goto bad_fork_cleanup_security;
-	retval = copy_files(clone_flags, p, args->no_files);
+	retval = copy_files(args, p);
 	if (retval)
 		goto bad_fork_cleanup_semundo;
 	retval = copy_fs(clone_flags, p,
@@ -2330,7 +2384,7 @@ __latent_entropy struct task_struct *copy_process(
 	retval = copy_signal(clone_flags, p);
 	if (retval)
 		goto bad_fork_cleanup_sighand;
-	retval = copy_mm(clone_flags, p);
+	retval = copy_mm(args, p);
 	if (retval)
 		goto bad_fork_cleanup_signal;
 	retval = copy_namespaces(clone_flags, p);
@@ -2494,6 +2548,8 @@ __latent_entropy struct task_struct *copy_process(
 		p->exit_signal = args->exit_signal;
 	}
 
+	darwin_fork_copy_process_finish(clone_flags, p, pid, args);
+
 	klp_copy_process(p);
 
 	sched_core_fork(p);
@@ -2558,7 +2614,7 @@ __latent_entropy struct task_struct *copy_process(
 			p->signal->has_child_subreaper = p->real_parent->signal->has_child_subreaper ||
 							 p->real_parent->signal->is_child_subreaper;
 			if (clone_flags & CLONE_AUTOREAP)
-				p->signal->autoreap = 1;
+				WRITE_ONCE(p->signal->autoreap, true);
 			list_add_tail(&p->sibling, &p->real_parent->children);
 			list_add_tail_rcu(&p->tasks, &init_task.tasks);
 			attach_pid(p, PIDTYPE_TGID);
@@ -2804,10 +2860,12 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 	 * Do this prior waking up the new thread - the thread pointer
 	 * might get invalid after that point, if the thread exits quickly.
 	 */
+	darwin_fork_clone_before_trace(p, args);
 	trace_sched_process_fork(current, p);
 
 	pid = get_task_pid(p, PIDTYPE_PID);
 	nr = pid_vnr(pid);
+	darwin_fork_clone_notify_child(p, nr, args);
 
 	if (clone_flags & CLONE_PARENT_SETTID)
 		put_user(nr, args->parent_tid);
@@ -2825,6 +2883,7 @@ pid_t kernel_clone(struct kernel_clone_args *args)
 		task_unlock(p);
 	}
 
+	darwin_fork_clone_before_wake(p, args);
 	wake_up_new_task(p);
 
 	/* forking complete and child started to run, tell ptracer */
@@ -2880,6 +2939,9 @@ SYSCALL_DEFINE0(fork)
 #ifdef CONFIG_MMU
 	struct kernel_clone_args args = {
 		.exit_signal = SIGCHLD,
+#ifdef CONFIG_BINFMT_MACHO
+		.darwin = darwin_sys_fork_args(),
+#endif
 	};
 
 	return kernel_clone(&args);
@@ -3247,7 +3309,7 @@ static int unshare_fd(unsigned long unshare_flags, struct files_struct **new_fdp
 
 	if ((unshare_flags & CLONE_FILES) &&
 	    (fd && atomic_read(&fd->count) > 1)) {
-		fd = dup_fd(fd, NULL);
+		fd = dup_fd(fd, NULL, false);
 		if (IS_ERR(fd))
 			return PTR_ERR(fd);
 		*new_fdp = fd;

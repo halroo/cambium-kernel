@@ -19,6 +19,7 @@
 #include <linux/uaccess.h>
 #include <linux/elf.h>
 #include <linux/hugetlb.h>
+#include <linux/darwin.h>
 
 #include <asm/elf.h>
 #include <asm/ia32.h>
@@ -158,6 +159,8 @@ arch_get_unmapped_area(struct file *filp, unsigned long addr, unsigned long len,
 	info.length = len;
 	info.low_limit = begin;
 	info.high_limit = end;
+	if (unlikely(!addr && darwin_mm_active(mm)))
+		info.high_limit = min(end, MACHO_SHARED_REGION_START_ADDR);
 	if (!(filp && is_file_hugepages(filp))) {
 		info.align_offset = pgoff << PAGE_SHIFT;
 		info.start_gap = stack_guard_placement(vm_flags);

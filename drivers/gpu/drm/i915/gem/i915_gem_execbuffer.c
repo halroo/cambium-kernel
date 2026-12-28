@@ -5,6 +5,7 @@
 
 #include <linux/dma-resv.h>
 #include <linux/highmem.h>
+#include <linux/prefetch.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
@@ -977,6 +978,29 @@ static int eb_lookup_vmas(struct i915_execbuffer *eb)
 	return 0;
 }
 
+/*
+ * The exec array is linear, but its VMAs, reservation objects and fence
+ * lists can all be on different cache lines. Overlap a few independent
+ * lookups with the current object. VMA references are already held, and
+ * the fence list is only consulted after locking all reservations.
+ */
+#define EB_PREFETCH_DISTANCE 8
+
+static inline void eb_prefetch_fences(struct i915_vma *vma, bool publish)
+{
+	struct dma_resv *resv = vma->obj->base.resv;
+	struct dma_resv_list *fences;
+
+	fences = rcu_dereference_protected(resv->fences, dma_resv_held(resv));
+	if (publish) {
+		prefetchw(&vma->active);
+		prefetchw(fences);
+	} else {
+		prefetch(&vma->node);
+		prefetch(fences);
+	}
+}
+
 static int eb_lock_vmas(struct i915_execbuffer *eb)
 {
 	unsigned int i;
@@ -985,6 +1009,13 @@ static int eb_lock_vmas(struct i915_execbuffer *eb)
 	for (i = 0; i < eb->buffer_count; i++) {
 		struct eb_vma *ev = &eb->vma[i];
 		struct i915_vma *vma = ev->vma;
+
+		if (i + EB_PREFETCH_DISTANCE < eb->buffer_count) {
+			struct i915_vma *next = eb->vma[i + EB_PREFETCH_DISTANCE].vma;
+
+			prefetchw(next->obj->base.resv);
+			prefetchw(&next->obj->obj_link);
+		}
 
 		err = i915_gem_object_lock(vma->obj, &eb->ww);
 		if (err)
@@ -1009,6 +1040,9 @@ static int eb_validate_vmas(struct i915_execbuffer *eb)
 		struct drm_i915_gem_exec_object2 *entry = &eb->exec[i];
 		struct eb_vma *ev = &eb->vma[i];
 		struct i915_vma *vma = ev->vma;
+
+		if (i + EB_PREFETCH_DISTANCE < eb->buffer_count)
+			eb_prefetch_fences(eb->vma[i + EB_PREFETCH_DISTANCE].vma, false);
 
 		err = eb_pin_vma(eb, entry, ev);
 		if (err == -EDEADLK)
@@ -2088,6 +2122,9 @@ static int eb_move_to_gpu(struct i915_execbuffer *eb)
 		struct i915_vma *vma = ev->vma;
 		unsigned int flags = ev->flags;
 		struct drm_i915_gem_object *obj = vma->obj;
+
+		if (i >= EB_PREFETCH_DISTANCE)
+			eb_prefetch_fences(eb->vma[i - EB_PREFETCH_DISTANCE].vma, true);
 
 		assert_vma_held(vma);
 

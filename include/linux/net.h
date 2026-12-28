@@ -75,6 +75,7 @@ struct pipe_inode_info;
 struct inode;
 struct file;
 struct net;
+struct darwin_socket;
 
 /* Historically, SOCKWQ_ASYNC_NOSPACE & SOCKWQ_ASYNC_WAITDATA were located
  * in sock->flags, but moved into sk->sk_wq->flags to be RCU protected.
@@ -169,6 +170,9 @@ struct socket {
 	const struct proto_ops	*ops; /* Might change with IPV6_ADDRFORM or MPTCP. */
 
 	struct socket_wq	wq;
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_socket	*darwin_sock;
+#endif
 };
 
 /*

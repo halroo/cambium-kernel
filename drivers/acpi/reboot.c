@@ -38,6 +38,9 @@ void acpi_reboot(void)
 	struct acpi_generic_address *rr;
 	u8 reset_value;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return;
+
 	if (acpi_disabled)
 		return;
 

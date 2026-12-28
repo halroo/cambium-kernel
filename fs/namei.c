@@ -22,6 +22,7 @@
 #include <linux/fs.h>
 #include <linux/filelock.h>
 #include <linux/namei.h>
+#include <linux/darwin.h>
 #include <linux/pagemap.h>
 #include <linux/sched/mm.h>
 #include <linux/fsnotify.h>
@@ -156,6 +157,10 @@ static inline void initname(struct filename *name)
 {
 	name->aname = NULL;
 	name->refcnt = 1;
+#ifdef CONFIG_BINFMT_MACHO
+	name->macho_resolve = 0;
+	name->macho_path_offset = 0;
+#endif
 }
 
 static int getname_long(struct filename *name, const char __user *filename)
@@ -219,6 +224,7 @@ do_getname(const char __user *filename, int flags, bool incomplete)
 	}
 
 	initname(result);
+	macho_parse_path(result);
 	if (likely(!incomplete))
 		audit_getname(result);
 	return result;
@@ -279,6 +285,7 @@ static struct filename *do_getname_kernel(const char *filename, bool incomplete)
 	}
 	result->name = p;
 	initname(result);
+	macho_parse_path(result);
 	if (likely(!incomplete))
 		audit_getname(result);
 	return result;
@@ -465,9 +472,15 @@ static int acl_permission_check(struct mnt_idmap *idmap,
 
 	/* Are we the owner? If so, ACL's don't matter */
 	vfsuid = i_uid_into_vfsuid(idmap, inode);
-	if (likely(vfsuid_eq_kuid(vfsuid, current_fsuid()))) {
+	if (likely(vfsuid_eq_kuid(vfsuid, current_fsuid())) ||
+	    darwin_vfs_ignore_ownership(inode)) {
 		mask &= 7;
 		mode >>= 6;
+		if ((mask & ~mode) && darwin_vfs_ignore_node_permissions()) {
+			if (!(mask & MAY_EXEC) || S_ISDIR(inode->i_mode) ||
+			    (inode->i_mode & 0111))
+				return 0;
+		}
 		return (mask & ~mode) ? -EACCES : 0;
 	}
 
@@ -650,6 +663,12 @@ int inode_permission(struct mnt_idmap *idmap,
 			return -EACCES;
 	}
 
+	if (mask & (MAY_OPEN | MAY_ACCESS)) {
+		retval = darwin_acl_permission(idmap, inode, mask);
+		if (unlikely(retval))
+			return retval;
+	}
+
 	retval = do_inode_permission(idmap, inode, mask);
 	if (unlikely(retval))
 		return retval;
@@ -743,6 +762,10 @@ struct nameidata {
 	} *stack, internal[EMBEDDED_LEVELS];
 	struct filename	*name;
 	const char *pathname;
+#ifdef CONFIG_BINFMT_MACHO
+	struct files_struct *macho_fd_files;
+	struct darwin_fd_link macho_fd_link;
+#endif
 	struct nameidata *saved;
 	unsigned	root_seq;
 	int		dfd;
@@ -753,6 +776,7 @@ struct nameidata {
 #define ND_ROOT_PRESET 1
 #define ND_ROOT_GRABBED 2
 #define ND_JUMPED 4
+#define ND_CACHED_ALIAS 8
 
 static void __set_nameidata(struct nameidata *p, int dfd, struct filename *name)
 {
@@ -765,6 +789,10 @@ static void __set_nameidata(struct nameidata *p, int dfd, struct filename *name)
 	p->path.mnt = NULL;
 	p->path.dentry = NULL;
 	p->total_link_count = old ? old->total_link_count : 0;
+#ifdef CONFIG_BINFMT_MACHO
+	p->macho_fd_files = NULL;
+	p->macho_fd_link = (struct darwin_fd_link){};
+#endif
 	p->saved = old;
 	current->nameidata = p;
 }
@@ -790,6 +818,22 @@ static void restore_nameidata(void)
 	if (now->stack != now->internal)
 		kfree(now->stack);
 }
+
+#ifdef CONFIG_BINFMT_MACHO
+struct files_struct *nd_macho_fd_files(const struct nameidata *nd)
+{
+	return nd->macho_fd_files;
+}
+
+bool nd_try_set_macho_fd_link(struct nameidata *nd, const struct darwin_fd_link *link)
+{
+	if (nd->macho_fd_link.file || (nd->flags & LOOKUP_PARENT) ||
+	    !(nd->flags & LOOKUP_OPEN))
+		return false;
+	nd->macho_fd_link = *link;
+	return true;
+}
+#endif
 
 static bool nd_alloc_stack(struct nameidata *nd)
 {
@@ -1092,6 +1136,9 @@ static int complete_walk(struct nameidata *nd)
 	if (likely(!(dentry->d_flags & DCACHE_OP_WEAK_REVALIDATE)))
 		return 0;
 
+	if (nd->state & ND_CACHED_ALIAS)
+		return -EAGAIN;
+
 	status = dentry->d_op->d_weak_revalidate(dentry, nd->flags);
 	if (status > 0)
 		return 0;
@@ -1113,6 +1160,16 @@ static int set_root(struct nameidata *nd)
 	 */
 	if (WARN_ON(nd->flags & LOOKUP_IS_SCOPED))
 		return -ENOTRECOVERABLE;
+
+	if (unlikely(darwin_unixlib_in_syscall())) {
+		if (!darwin_unixlib_get_root(&nd->root,
+					     !!(nd->flags & LOOKUP_RCU),
+					     &nd->root_seq))
+			return -ENODEV;
+		if (!(nd->flags & LOOKUP_RCU))
+			nd->state |= ND_ROOT_GRABBED;
+		return 0;
+	}
 
 	if (nd->flags & LOOKUP_RCU) {
 		unsigned seq;
@@ -1538,6 +1595,7 @@ static bool choose_mountpoint(struct mount *m, const struct path *root,
 static int follow_automount(struct path *path, int *count, unsigned lookup_flags)
 {
 	struct dentry *dentry = path->dentry;
+	int error;
 
 	/* We don't want to mount if someone's just doing a stat -
 	 * unless they're stat'ing a directory and appended a '/' to
@@ -1561,6 +1619,10 @@ static int follow_automount(struct path *path, int *count, unsigned lookup_flags
 
 	if (count && (*count)++ >= MAXSYMLINKS)
 		return -ELOOP;
+
+	error = security_path_automount(path);
+	if (error)
+		return error;
 
 	return finish_automount(dentry->d_op->d_automount(path), path);
 }
@@ -1793,7 +1855,11 @@ static struct dentry *lookup_one_qstr_excl(const struct qstr *name,
 	struct dentry *dentry;
 	struct dentry *old;
 	struct inode *dir;
+	unsigned int policy = flags & (LOOKUP_MACHO_UNIQUE |
+				       LOOKUP_MACHO_TRAILING_NOFOLLOW);
+	int error;
 
+	flags &= ~policy;
 	dentry = lookup_dcache(name, base, flags);
 	if (dentry)
 		goto found;
@@ -1815,6 +1881,17 @@ static struct dentry *lookup_one_qstr_excl(const struct qstr *name,
 found:
 	if (IS_ERR(dentry))
 		return dentry;
+	if ((policy & LOOKUP_MACHO_TRAILING_NOFOLLOW) && d_is_symlink(dentry)) {
+		dput(dentry);
+		return ERR_PTR(-ELOOP);
+	}
+	if (policy & LOOKUP_MACHO_UNIQUE) {
+		error = macho_path_check_unique(dentry);
+		if (error) {
+			dput(dentry);
+			return ERR_PTR(error);
+		}
+	}
 	if (d_is_negative(dentry) && !(flags & LOOKUP_CREATE)) {
 		dput(dentry);
 		return ERR_PTR(-ENOENT);
@@ -2040,6 +2117,18 @@ static noinline const char *pick_link(struct nameidata *nd, struct path *link,
 	if (unlikely(nd->flags & LOOKUP_NO_SYMLINKS) ||
 			unlikely(link->mnt->mnt_flags & MNT_NOSYMFOLLOW))
 		return ERR_PTR(-ELOOP);
+
+	if (!(nd->state & ND_CACHED_ALIAS)) {
+		error = security_path_follow_link(&last->link,
+						  nd->flags & LOOKUP_RCU);
+		if (unlikely(error == -ECHILD)) {
+			if (!try_to_unlazy(nd))
+				return ERR_PTR(-ECHILD);
+			error = security_path_follow_link(&last->link, false);
+		}
+		if (unlikely(error))
+			return ERR_PTR(error);
+	}
 
 	if (unlikely(atime_needs_update(&last->link, inode))) {
 		if (nd->flags & LOOKUP_RCU) {
@@ -2610,6 +2699,8 @@ static int link_path_walk(const char *name, struct nameidata *nd)
 
 		switch(lastword) {
 		case LAST_WORD_IS_DOTDOT:
+			if (macho_path_policy(nd->name) & MACHO_RESOLVE_NODOTDOT)
+				return -EMACHONOTCAPABLE;
 			nd->last_type = LAST_DOTDOT;
 			nd->state |= ND_JUMPED;
 			break;
@@ -2678,6 +2769,14 @@ static const char *path_init(struct nameidata *nd, unsigned flags)
 {
 	int error;
 	const char *s = nd->pathname;
+	int policy = macho_path_policy(nd->name);
+
+#ifdef CONFIG_BINFMT_MACHO
+	if (nd->name)
+		s += nd->name->macho_path_offset;
+#endif
+	if (policy > 0 && (policy & MACHO_RESOLVE_NOFOLLOW_ANY))
+		flags |= LOOKUP_NO_SYMLINKS;
 
 	/* LOOKUP_CACHED requires RCU, ask caller to retry */
 	if (unlikely((flags & (LOOKUP_RCU | LOOKUP_CACHED)) == LOOKUP_CACHED))
@@ -2692,6 +2791,8 @@ static const char *path_init(struct nameidata *nd, unsigned flags)
 
 	nd->flags = flags;
 	nd->state |= ND_JUMPED;
+	if (unlikely(policy < 0))
+		return ERR_PTR(policy);
 
 	nd->m_seq = __read_seqcount_begin(&mount_lock.seqcount);
 	nd->r_seq = __read_seqcount_begin(&rename_lock.seqcount);
@@ -2725,7 +2826,20 @@ static const char *path_init(struct nameidata *nd, unsigned flags)
 
 	/* Relative pathname -- get the starting-point it is relative to. */
 	if (nd->dfd == AT_FDCWD) {
-		if (flags & LOOKUP_RCU) {
+		if (unlikely(darwin_unixlib_in_syscall())) {
+			if (!darwin_unixlib_get_root(&nd->path,
+						     !!(flags & LOOKUP_RCU),
+						     &nd->seq))
+				return ERR_PTR(-ENODEV);
+			nd->inode = nd->path.dentry->d_inode;
+			nd->root = nd->path;
+			if (flags & LOOKUP_RCU) {
+				nd->root_seq = nd->seq;
+			} else {
+				path_get(&nd->root);
+				nd->state |= ND_ROOT_GRABBED;
+			}
+		} else if (flags & LOOKUP_RCU) {
 			struct fs_struct *fs = current->fs;
 			unsigned seq;
 
@@ -2757,6 +2871,16 @@ static const char *path_init(struct nameidata *nd, unsigned flags)
 
 		if (*s && unlikely(!d_can_lookup(dentry)))
 			return ERR_PTR(-ENOTDIR);
+
+		if (unlikely(*s && darwin_unixlib_in_syscall())) {
+			if (flags & LOOKUP_RCU)
+				return ERR_PTR(-ECHILD);
+			if (!darwin_unixlib_path_allowed(&fd_file(f)->f_path))
+				return ERR_PTR(-EXDEV);
+			if (!darwin_unixlib_get_root(&nd->root, false, NULL))
+				return ERR_PTR(-ENODEV);
+			nd->state |= ND_ROOT_GRABBED;
+		}
 
 		nd->path = fd_file(f)->f_path;
 		if (flags & LOOKUP_RCU) {
@@ -2818,6 +2942,8 @@ static int path_lookupat(struct nameidata *nd, unsigned flags, struct path *path
 	}
 	if (!err)
 		err = complete_walk(nd);
+	if (!err && (macho_path_policy(nd->name) & MACHO_RESOLVE_UNIQUE))
+		err = macho_path_check_unique(nd->path.dentry);
 
 	if (!err && nd->flags & LOOKUP_DIRECTORY)
 		if (!d_can_lookup(nd->path.dentry))
@@ -3036,6 +3162,31 @@ int kern_path(const char *name, unsigned int flags, struct path *path)
 	return filename_lookup(AT_FDCWD, filename, flags, path, NULL);
 }
 EXPORT_SYMBOL(kern_path);
+
+#ifdef CONFIG_BINFMT_MACHO
+/* Alias checks run under a directory lock. Never fall back to ref-walk. */
+int darwin_cached_parent_path(const struct path *root, const char *name,
+			      struct path *path)
+{
+	struct nameidata nd;
+	int error, saved_links;
+
+	if (name[0] != '/')
+		return -EINVAL;
+
+	set_nameidata(&nd, AT_FDCWD, NULL, root);
+	nd.pathname = name;
+	nd.state |= ND_CACHED_ALIAS;
+	/* Alias resolution has its own symlink traversal budget. */
+	saved_links = nd.total_link_count;
+	nd.total_link_count = 0;
+	error = path_lookupat(&nd, LOOKUP_RCU | LOOKUP_CACHED | LOOKUP_FOLLOW |
+			      LOOKUP_DIRECTORY | LOOKUP_NO_MAGICLINKS, path);
+	nd.total_link_count = saved_links;
+	restore_nameidata();
+	return error == -ECHILD ? -EAGAIN : error;
+}
+#endif
 
 /**
  * vfs_path_parent_lookup - lookup a parent path relative to a dentry-vfsmount pair
@@ -3702,6 +3853,7 @@ int may_delete_dentry(struct mnt_idmap *idmap, struct inode *dir,
 
 	if (check_sticky(idmap, dir, inode) || IS_APPEND(inode) ||
 	    IS_IMMUTABLE(inode) || IS_SWAPFILE(inode) ||
+	    (IS_MACHO_NOUNLINK(inode) && !darwin_sip_installer_exempt()) ||
 	    HAS_UNMAPPED_ID(idmap, inode))
 		return -EPERM;
 	if (isdir) {
@@ -3862,7 +4014,7 @@ static void unlock_rename(struct dentry *p1, struct dentry *p2)
  * Returns: zero or an error.
  */
 static int
-__start_renaming(struct renamedata *rd, int lookup_flags,
+__start_renaming(struct renamedata *rd, int old_flags, int new_flags,
 		 struct qstr *old_last, struct qstr *new_last)
 {
 	struct dentry *trap;
@@ -3880,13 +4032,13 @@ __start_renaming(struct renamedata *rd, int lookup_flags,
 		return PTR_ERR(trap);
 
 	d1 = lookup_one_qstr_excl(old_last, rd->old_parent,
-				  lookup_flags);
+				  old_flags);
 	err = PTR_ERR(d1);
 	if (IS_ERR(d1))
 		goto out_unlock;
 
 	d2 = lookup_one_qstr_excl(new_last, rd->new_parent,
-				  lookup_flags | target_flags);
+				  new_flags | target_flags);
 	err = PTR_ERR(d2);
 	if (IS_ERR(d2))
 		goto out_dput_d1;
@@ -3952,7 +4104,7 @@ int start_renaming(struct renamedata *rd, int lookup_flags,
 	err = lookup_one_common(rd->mnt_idmap, new_last, rd->new_parent);
 	if (err)
 		return err;
-	return __start_renaming(rd, lookup_flags, old_last, new_last);
+	return __start_renaming(rd, lookup_flags, lookup_flags, old_last, new_last);
 }
 EXPORT_SYMBOL(start_renaming);
 
@@ -4266,6 +4418,12 @@ static int may_open(struct mnt_idmap *idmap, const struct path *path,
 		VFS_BUG_ON_INODE(!IS_ANON_FILE(inode), inode);
 	}
 
+	if (acc_mode) {
+		error = security_path_open_perm(path, acc_mode, flag);
+		if (error)
+			return error;
+	}
+
 	error = inode_permission(idmap, inode, MAY_OPEN | acc_mode);
 	if (error)
 		return error;
@@ -4273,6 +4431,11 @@ static int may_open(struct mnt_idmap *idmap, const struct path *path,
 	/*
 	 * An append-only file must be opened in append mode for writing.
 	 */
+	if ((flag & (O_APPEND | O_TRUNC)) == (O_APPEND | O_TRUNC)) {
+		error = darwin_acl_permission(idmap, inode, MAY_WRITE);
+		if (error)
+			return error;
+	}
 	if (IS_APPEND(inode)) {
 		if  ((flag & O_ACCMODE) != O_RDONLY && !(flag & O_APPEND))
 			return -EPERM;
@@ -4516,7 +4679,10 @@ retry:
 	}
 	if (create_error)
 		open_flag &= ~O_CREAT;
-	if (dir_inode->i_op->atomic_open) {
+	/* Resolve and validate the object before an atomic open can change it. */
+	if (dir_inode->i_op->atomic_open &&
+	    !(macho_path_policy(nd->name) & (MACHO_RESOLVE_UNIQUE |
+					    MACHO_RESOLVE_NOFOLLOW_ANY))) {
 		if (nd->flags & LOOKUP_DIRECTORY)
 			open_flag |= O_DIRECTORY;
 		dentry = atomic_open(&nd->path, dentry, file, open_flag, mode,
@@ -4798,13 +4964,31 @@ static int do_open(struct nameidata *nd,
 		error = complete_walk(nd);
 		if (error)
 			return error;
+		if (macho_path_policy(nd->name) & MACHO_RESOLVE_UNIQUE) {
+			error = macho_path_check_unique(nd->path.dentry);
+			if (error)
+				return error;
+		}
 	}
 	if (!(file->f_mode & FMODE_CREATED))
 		audit_inode(nd->name, nd->path.dentry, 0);
 	idmap = mnt_idmap(nd->path.mnt);
+	if ((open_flag & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) &&
+	    !(file->f_mode & FMODE_CREATED))
+		return -EEXIST;
+	acc_mode = op->acc_mode;
+	if (darwin_shm_backing(&nd->path) && d_is_reg(nd->path.dentry)) {
+		if (!(file->f_mode & FMODE_CREATED)) {
+			error = darwin_shm_check_open(nd->path.dentry, open_flag);
+			if (error)
+				return error;
+		}
+		/* Darwin accepts O_TRUNC only before allocation and leaves size unchanged. */
+		open_flag &= ~O_TRUNC;
+		if ((open_flag & O_ACCMODE) == O_RDONLY)
+			acc_mode &= ~MAY_WRITE;
+	}
 	if (open_flag & O_CREAT) {
-		if ((open_flag & O_EXCL) && !(file->f_mode & FMODE_CREATED))
-			return -EEXIST;
 		if (d_is_dir(nd->path.dentry))
 			return -EISDIR;
 		error = may_create_in_sticky(idmap, nd,
@@ -4819,8 +5003,32 @@ static int do_open(struct nameidata *nd,
 	if ((nd->flags & LOOKUP_DIRECTORY) && !d_can_lookup(nd->path.dentry))
 		return -ENOTDIR;
 
+#ifdef CONFIG_BINFMT_MACHO
+	if (op->macho_symlink && d_is_symlink(nd->path.dentry)) {
+		int sym_acc = ((open_flag & O_ACCMODE) != O_WRONLY ? MAY_READ : 0) |
+			      ((open_flag & O_ACCMODE) != O_RDONLY ? MAY_WRITE : 0);
+
+		if ((open_flag & O_TRUNC) || op->macho_flock)
+			return -EOPNOTSUPP;
+		error = security_path_open_perm(&nd->path, sym_acc, open_flag);
+		if (error)
+			return error;
+		error = inode_permission(idmap, d_backing_inode(nd->path.dentry),
+					 MAY_OPEN | op->acc_mode);
+		if (error)
+			return error;
+
+		/* Pin the final symlink itself with a non-I/O descriptor. */
+		file->f_flags = O_PATH | O_NOFOLLOW |
+			(open_flag & (O_ACCMODE | O_APPEND | O_NONBLOCK));
+		error = vfs_open(&nd->path, file);
+		if (!error)
+			error = security_file_open(file);
+		return error ?: security_file_post_open(file, op->acc_mode);
+	}
+#endif
+
 	do_truncate = false;
-	acc_mode = op->acc_mode;
 	if (file->f_mode & FMODE_CREATED) {
 		/* Don't check for write permission, don't truncate */
 		open_flag &= ~O_TRUNC;
@@ -4836,6 +5044,10 @@ static int do_open(struct nameidata *nd,
 		error = vfs_open(&nd->path, file);
 	if (!error)
 		error = security_file_post_open(file, op->acc_mode);
+#ifdef CONFIG_BINFMT_MACHO
+	if (!error && op->macho_flock)
+		error = macho_flock_file(file, op->macho_flock);
+#endif
 	if (!error && do_truncate)
 		error = handle_truncate(idmap, file);
 	if (unlikely(error > 0)) {
@@ -4976,8 +5188,8 @@ static int do_o_path(struct nameidata *nd, unsigned flags, struct file *file)
 	return error;
 }
 
-static struct file *path_openat(struct nameidata *nd,
-			const struct open_flags *op, unsigned flags)
+static struct file *path_openat(struct nameidata *nd, const struct open_flags *op,
+				unsigned int flags, struct darwin_open_file_info *info)
 {
 	struct file *file;
 	int error;
@@ -4995,6 +5207,27 @@ static struct file *path_openat(struct nameidata *nd,
 		while (!(error = link_path_walk(s, nd)) &&
 		       (s = open_last_lookups(nd, file, op)) != NULL)
 			;
+#ifdef CONFIG_BINFMT_MACHO
+		if (nd->macho_fd_link.file) {
+			struct file *dup = no_free_ptr(nd->macho_fd_link.file);
+
+			if (!error)
+				error = complete_walk(nd);
+			if (!error)
+				error = macho_open_fd_link(nd->name, &nd->path, nd->flags,
+							   nd->macho_fd_link.guard_flags, op, dup);
+			if (!error) {
+				terminate_walk(nd);
+				fput_close(file);
+				if (info) {
+					info->duplicated = true;
+					info->cloexec = nd->macho_fd_link.cloexec;
+				}
+				return dup;
+			}
+			fput(dup);
+		}
+#endif
 		if (!error)
 			error = do_open(nd, file, op);
 		terminate_walk(nd);
@@ -5015,8 +5248,10 @@ static struct file *path_openat(struct nameidata *nd,
 	return ERR_PTR(error);
 }
 
-struct file *do_file_open(int dfd, struct filename *pathname,
-		const struct open_flags *op)
+struct file *do_file_open_with_files(int dfd, struct filename *pathname,
+				     const struct open_flags *op,
+				     struct files_struct *macho_fd_files,
+				     struct darwin_open_file_info *info)
 {
 	struct nameidata nd;
 	int flags = op->lookup_flags;
@@ -5025,13 +5260,21 @@ struct file *do_file_open(int dfd, struct filename *pathname,
 	if (IS_ERR(pathname))
 		return ERR_CAST(pathname);
 	set_nameidata(&nd, dfd, pathname, NULL);
-	filp = path_openat(&nd, op, flags | LOOKUP_RCU);
+#ifdef CONFIG_BINFMT_MACHO
+	nd.macho_fd_files = macho_fd_files;
+#endif
+	filp = path_openat(&nd, op, flags | LOOKUP_RCU, info);
 	if (unlikely(filp == ERR_PTR(-ECHILD)))
-		filp = path_openat(&nd, op, flags);
+		filp = path_openat(&nd, op, flags, info);
 	if (unlikely(filp == ERR_PTR(-ESTALE)))
-		filp = path_openat(&nd, op, flags | LOOKUP_REVAL);
+		filp = path_openat(&nd, op, flags | LOOKUP_REVAL, info);
 	restore_nameidata();
 	return filp;
+}
+
+struct file *do_file_open(int dfd, struct filename *pathname, const struct open_flags *op)
+{
+	return do_file_open_with_files(dfd, pathname, op, NULL, NULL);
 }
 
 struct file *do_file_open_root(const struct path *root,
@@ -5049,11 +5292,11 @@ struct file *do_file_open_root(const struct path *root,
 		return ERR_CAST(filename);
 
 	set_nameidata(&nd, -1, filename, root);
-	file = path_openat(&nd, op, flags | LOOKUP_RCU);
+	file = path_openat(&nd, op, flags | LOOKUP_RCU, NULL);
 	if (unlikely(file == ERR_PTR(-ECHILD)))
-		file = path_openat(&nd, op, flags);
+		file = path_openat(&nd, op, flags, NULL);
 	if (unlikely(file == ERR_PTR(-ESTALE)))
-		file = path_openat(&nd, op, flags | LOOKUP_REVAL);
+		file = path_openat(&nd, op, flags | LOOKUP_REVAL, NULL);
 	restore_nameidata();
 	return file;
 }
@@ -5069,7 +5312,8 @@ static struct dentry *filename_create(int dfd, struct filename *name,
 	enum last_type type;
 	int error;
 
-	error = filename_parentat(dfd, name, reval_flag, path, &last, &type);
+	error = filename_parentat(dfd, name, reval_flag | (lookup_flags & LOOKUP_NO_SYMLINKS),
+				  path, &last, &type);
 	if (error)
 		return ERR_PTR(error);
 
@@ -5088,6 +5332,7 @@ static struct dentry *filename_create(int dfd, struct filename *name,
 	 */
 	if (last.name[last.len] && !want_dir)
 		create_flags &= ~LOOKUP_CREATE;
+	create_flags |= macho_path_last_flags(name, &last);
 	dentry = start_dirop(path->dentry, &last, reval_flag | create_flags);
 	if (IS_ERR(dentry))
 		goto out_drop_write;
@@ -5266,8 +5511,11 @@ int vfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
 		return error;
 
 	error = dir->i_op->mknod(idmap, dir, dentry, mode, dev);
-	if (!error)
+	if (!error) {
+		if (unlikely(S_ISBLK(mode)))
+			darwin_bump_devnode_gen();
 		fsnotify_create(dir, dentry);
+	}
 	return error;
 }
 EXPORT_SYMBOL(vfs_mknod);
@@ -5296,21 +5544,53 @@ int filename_mknodat(int dfd, struct filename *name, umode_t mode,
 	struct mnt_idmap *idmap;
 	struct dentry *dentry;
 	struct path path;
+	bool darwin = darwin_bsd_dispatch();
+	bool device = S_ISCHR(mode) || S_ISBLK(mode);
+	dev_t rdev = device ? new_decode_dev(dev) : 0;
 	int error;
 	unsigned int lookup_flags = 0;
 
-	error = may_mknod(mode);
-	if (error)
-		return error;
+	if (darwin) {
+		/* XNU dispatches FIFOs before checking superuser privileges. */
+		if (!S_ISFIFO(mode) && !uid_eq(current_euid(), GLOBAL_ROOT_UID))
+			return -EPERM;
+	} else {
+		error = may_mknod(mode);
+		if (error)
+			return error;
+	}
 retry:
 	dentry = filename_create(dfd, name, &path, lookup_flags);
 	if (IS_ERR(dentry))
 		return PTR_ERR(dentry);
 
+	if (darwin && !S_ISFIFO(mode) && !device) {
+		error = -EINVAL;
+		goto out2;
+	}
+
 	error = security_path_mknod(&path, dentry,
 			mode_strip_umask(path.dentry->d_inode, mode), dev);
 	if (error)
 		goto out2;
+
+	if (darwin && device) {
+		/* Darwin tmpfs supports FIFO creation but has no device nodes. */
+		if (path.dentry->d_sb->s_magic == TMPFS_MAGIC &&
+		    !strcmp(path.dentry->d_sb->s_type->name, "tmpfs")) {
+			error = -EPERM;
+			goto out2;
+		}
+		if (MAJOR(rdev) > U8_MAX) {
+			error = -EOVERFLOW;
+			goto out2;
+		}
+		/* A Darwin character device has no whiteout privilege exemption. */
+		if (S_ISCHR(mode) && rdev == WHITEOUT_DEV && !capable(CAP_MKNOD)) {
+			error = -EPERM;
+			goto out2;
+		}
+	}
 
 	idmap = mnt_idmap(path.mnt);
 	switch (mode & S_IFMT) {
@@ -5321,7 +5601,7 @@ retry:
 			break;
 		case S_IFCHR: case S_IFBLK:
 			error = vfs_mknod(idmap, path.dentry->d_inode,
-					  dentry, mode, new_decode_dev(dev), &di);
+					  dentry, mode, rdev, &di);
 			break;
 		case S_IFIFO: case S_IFSOCK:
 			error = vfs_mknod(idmap, path.dentry->d_inode,
@@ -5498,6 +5778,10 @@ int vfs_rmdir(struct mnt_idmap *idmap, struct inode *dir,
 	dget(dentry);
 	inode_lock(dentry->d_inode);
 
+	error = -EPERM;
+	if (IS_MACHO_NOUNLINK(dentry->d_inode) && !darwin_sip_installer_exempt())
+		goto out;
+
 	error = -EBUSY;
 	if (is_local_mountpoint(dentry) ||
 	    (dentry->d_inode->i_flags & S_KERNEL_FILE))
@@ -5529,14 +5813,14 @@ out:
 }
 EXPORT_SYMBOL(vfs_rmdir);
 
-int filename_rmdir(int dfd, struct filename *name)
+int do_filename_rmdir(int dfd, struct filename *name,
+			     unsigned int lookup_flags)
 {
 	int error;
 	struct dentry *dentry;
 	struct path path;
 	struct qstr last;
 	enum last_type type;
-	unsigned int lookup_flags = 0;
 	struct delegated_inode delegated_inode = { };
 retry:
 	error = filename_parentat(dfd, name, lookup_flags, &path, &last, &type);
@@ -5561,10 +5845,17 @@ retry:
 	if (error)
 		goto exit2;
 
-	dentry = start_dirop(path.dentry, &last, lookup_flags);
+	dentry = start_dirop(path.dentry, &last,
+			     lookup_flags | macho_path_last_flags(name, &last));
 	error = PTR_ERR(dentry);
 	if (IS_ERR(dentry))
 		goto exit3;
+	/* A trailing slash would make Darwin follow a terminal symlink. */
+	if ((lookup_flags & LOOKUP_NO_SYMLINKS) && last.name[last.len] &&
+	    d_is_symlink(dentry)) {
+		error = -ELOOP;
+		goto exit4;
+	}
 	error = security_path_rmdir(&path, dentry);
 	if (error)
 		goto exit4;
@@ -5586,6 +5877,11 @@ exit2:
 		goto retry;
 	}
 	return error;
+}
+
+int filename_rmdir(int dfd, struct filename *name)
+{
+	return do_filename_rmdir(dfd, name, 0);
 }
 
 SYSCALL_DEFINE1(rmdir, const char __user *, pathname)
@@ -5632,7 +5928,8 @@ int vfs_unlink(struct mnt_idmap *idmap, struct inode *dir,
 		return -EPERM;
 
 	inode_lock(target);
-	if (IS_SWAPFILE(target))
+	if (IS_SWAPFILE(target) ||
+	    (IS_MACHO_NOUNLINK(target) && !darwin_sip_installer_exempt()))
 		error = -EPERM;
 	else if (is_local_mountpoint(dentry))
 		error = -EBUSY;
@@ -5647,6 +5944,8 @@ int vfs_unlink(struct mnt_idmap *idmap, struct inode *dir,
 				goto out;
 			error = dir->i_op->unlink(dir, dentry);
 			if (!error) {
+				if (unlikely(S_ISBLK(target->i_mode)))
+					darwin_bump_devnode_gen();
 				dont_mount(dentry);
 				detach_mounts(dentry);
 			}
@@ -5673,7 +5972,8 @@ EXPORT_SYMBOL(vfs_unlink);
  * writeout happening, and we don't want to prevent access to the directory
  * while waiting on the I/O.
  */
-int filename_unlinkat(int dfd, struct filename *name)
+int do_filename_unlinkat(int dfd, struct filename *name,
+				unsigned int lookup_flags)
 {
 	int error;
 	struct dentry *dentry;
@@ -5682,7 +5982,6 @@ int filename_unlinkat(int dfd, struct filename *name)
 	enum last_type type;
 	struct inode *inode;
 	struct delegated_inode delegated_inode = { };
-	unsigned int lookup_flags = 0;
 retry:
 	error = filename_parentat(dfd, name, lookup_flags, &path, &last, &type);
 	if (error)
@@ -5696,14 +5995,17 @@ retry:
 	if (error)
 		goto exit_path_put;
 retry_deleg:
-	dentry = start_dirop(path.dentry, &last, lookup_flags);
+	dentry = start_dirop(path.dentry, &last,
+			     lookup_flags | macho_path_last_flags(name, &last));
 	error = PTR_ERR(dentry);
 	if (IS_ERR(dentry))
 		goto exit_drop_write;
 
 	/* Why not before? Because we want correct error value */
 	if (unlikely(last.name[last.len])) {
-		if (d_is_dir(dentry))
+		if ((lookup_flags & LOOKUP_NO_SYMLINKS) && d_is_symlink(dentry))
+			error = -ELOOP;
+		else if (d_is_dir(dentry))
 			error = -EISDIR;
 		else
 			error = -ENOTDIR;
@@ -5734,6 +6036,11 @@ exit_path_put:
 		goto retry;
 	}
 	return error;
+}
+
+int filename_unlinkat(int dfd, struct filename *name)
+{
+	return do_filename_unlinkat(dfd, name, 0);
 }
 
 SYSCALL_DEFINE3(unlinkat, int, dfd, const char __user *, pathname, int, flag)
@@ -5945,14 +6252,13 @@ EXPORT_SYMBOL(vfs_link);
  * with linux 2.0, and to avoid hard-linking to directories
  * and other special files.  --ADM
 */
-int filename_linkat(int olddfd, struct filename *old,
-		    int newdfd, struct filename *new, int flags)
+int do_filename_linkat(int olddfd, struct filename *old, int newdfd,
+			      struct filename *new, int flags, unsigned int how)
 {
 	struct mnt_idmap *idmap;
 	struct dentry *new_dentry;
 	struct path old_path, new_path;
 	struct delegated_inode delegated_inode = { };
-	int how = 0;
 	int error;
 
 	if ((flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) != 0)
@@ -5974,7 +6280,7 @@ retry:
 		return error;
 
 	new_dentry = filename_create(newdfd, new, &new_path,
-					(how & LOOKUP_REVAL));
+					how & (LOOKUP_REVAL | LOOKUP_NO_SYMLINKS));
 	error = PTR_ERR(new_dentry);
 	if (IS_ERR(new_dentry))
 		goto out_putpath;
@@ -6008,6 +6314,12 @@ out_dput:
 out_putpath:
 	path_put(&old_path);
 	return error;
+}
+
+int filename_linkat(int olddfd, struct filename *old, int newdfd,
+		    struct filename *new, int flags)
+{
+	return do_filename_linkat(olddfd, old, newdfd, new, flags, 0);
 }
 
 SYSCALL_DEFINE5(linkat, int, olddfd, const char __user *, oldname,
@@ -6168,7 +6480,11 @@ int vfs_rename(struct renamedata *rd)
 	}
 
 	error = -EPERM;
-	if (IS_SWAPFILE(source) || (target && IS_SWAPFILE(target)))
+	if (IS_SWAPFILE(source) ||
+	    (IS_MACHO_NOUNLINK(source) && !darwin_sip_installer_exempt()) ||
+	    (target && (IS_SWAPFILE(target) ||
+			(IS_MACHO_NOUNLINK(target) &&
+			 !darwin_sip_installer_exempt()))))
 		goto out;
 
 	error = -EBUSY;
@@ -6243,16 +6559,17 @@ out:
 }
 EXPORT_SYMBOL(vfs_rename);
 
-int filename_renameat2(int olddfd, struct filename *from,
-		       int newdfd, struct filename *to, unsigned int flags)
+int do_filename_renameat2(int olddfd, struct filename *from,
+		       int newdfd, struct filename *to, unsigned int flags,
+				 unsigned int lookup_flags, bool darwin_volume)
 {
 	struct renamedata rd;
 	struct path old_path, new_path;
 	struct qstr old_last, new_last;
 	enum last_type old_type, new_type;
 	struct delegated_inode delegated_inode = { };
-	unsigned int lookup_flags = 0;
 	bool should_retry = false;
+	bool different_mounts;
 	int error;
 
 	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
@@ -6274,7 +6591,9 @@ retry:
 		goto exit1;
 
 	error = -EXDEV;
-	if (old_path.mnt != new_path.mnt)
+	different_mounts = old_path.mnt != new_path.mnt;
+	if (different_mounts &&
+	    (!darwin_volume || !macho_rename_same_volume(&old_path, &new_path)))
 		goto exit2;
 
 	error = -EBUSY;
@@ -6290,6 +6609,13 @@ retry:
 	if (error)
 		goto exit2;
 
+	/* Both mounts share the superblock freeze protection taken above. */
+	if (different_mounts) {
+		error = mnt_get_write_access(new_path.mnt);
+		if (error)
+			goto exit_write_old;
+	}
+
 retry_deleg:
 	rd.old_parent	   = old_path.dentry;
 	rd.mnt_idmap	   = mnt_idmap(old_path.mnt);
@@ -6297,10 +6623,19 @@ retry_deleg:
 	rd.delegated_inode = &delegated_inode;
 	rd.flags	   = flags;
 
-	error = __start_renaming(&rd, lookup_flags, &old_last, &new_last);
+	error = __start_renaming(&rd,
+				 lookup_flags | macho_path_last_flags(from, &old_last),
+				 lookup_flags | macho_path_last_flags(to, &new_last),
+				 &old_last, &new_last);
 	if (error)
 		goto exit_lock_rename;
 
+	if ((lookup_flags & LOOKUP_NO_SYMLINKS) &&
+	    ((old_last.name[old_last.len] && d_is_symlink(rd.old_dentry)) ||
+	     (new_last.name[new_last.len] && d_is_symlink(rd.new_dentry)))) {
+		error = -ELOOP;
+		goto exit_unlock;
+	}
 	if (flags & RENAME_EXCHANGE) {
 		if (!d_is_dir(rd.new_dentry)) {
 			error = -ENOTDIR;
@@ -6322,6 +6657,18 @@ retry_deleg:
 	if (error)
 		goto exit_unlock;
 
+	if (different_mounts && d_inode(rd.old_dentry) != d_inode(rd.new_dentry)) {
+		struct path source = { .mnt = old_path.mnt, .dentry = rd.old_dentry };
+		struct path target = { .mnt = new_path.mnt, .dentry = rd.new_dentry };
+
+		/* Child mounts stay attached to their original mount view. */
+		if ((d_is_dir(source.dentry) && path_has_submounts(&source)) ||
+		    (d_is_dir(target.dentry) && path_has_submounts(&target))) {
+			error = -EBUSY;
+			goto exit_unlock;
+		}
+	}
+
 	error = vfs_rename(&rd);
 exit_unlock:
 	end_renaming(&rd);
@@ -6331,6 +6678,9 @@ exit_lock_rename:
 		if (!error)
 			goto retry_deleg;
 	}
+	if (different_mounts)
+		mnt_put_write_access(new_path.mnt);
+exit_write_old:
 	mnt_drop_write(old_path.mnt);
 exit2:
 	if (retry_estale(error, lookup_flags))
@@ -6344,6 +6694,12 @@ exit1:
 		goto retry;
 	}
 	return error;
+}
+
+int filename_renameat2(int olddfd, struct filename *from, int newdfd,
+		       struct filename *to, unsigned int flags)
+{
+	return do_filename_renameat2(olddfd, from, newdfd, to, flags, 0, false);
 }
 
 SYSCALL_DEFINE5(renameat2, int, olddfd, const char __user *, oldname,

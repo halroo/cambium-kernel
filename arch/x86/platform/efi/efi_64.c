@@ -729,6 +729,12 @@ efi_thunk_reset_system(int reset_type, efi_status_t status,
 	u32 phys_data;
 	unsigned long flags;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-hw-guard: blocked efi_thunk_reset_system(%d)\n",
+			 reset_type);
+		return;
+	}
+
 	spin_lock_irqsave(&efi_runtime_lock, flags);
 
 	phys_data = virt_to_phys_or_null_size(data, data_size);

@@ -341,6 +341,9 @@ struct ucred {
 					  * plain text and require encryption
 					  */
 
+#define MSG_CMSG_MACHO		0x400000	/* Internal Darwin SCM receive */
+#define MSG_MACHO_UNIX_DGRAM	0x800000	/* Internal Darwin datagram send */
+#define MSG_DARWIN_SOCK_READ	0x1000000	/* Internal socket read_iter/kernel_recvmsg */
 #define MSG_SOCK_DEVMEM 0x2000000	/* Receive devmem skbs as cmsg */
 #define MSG_ZEROCOPY	0x4000000	/* Use user data in kernel path */
 #define MSG_SPLICE_PAGES 0x8000000	/* Splice the pages from the iterator in sendmsg() */
@@ -354,9 +357,10 @@ struct ucred {
 #define MSG_CMSG_COMPAT	0		/* We never have 32 bit fixups */
 #endif
 
-/* Flags to be cleared on entry by sendmsg and sendmmsg syscalls */
+/* Kernel-only flags to be cleared on user send entry. */
 #define MSG_INTERNAL_SENDMSG_FLAGS \
-	(MSG_SPLICE_PAGES | MSG_SENDPAGE_NOPOLICY | MSG_SENDPAGE_DECRYPTED | MSG_NO_SHARED_FRAGS)
+	(MSG_SPLICE_PAGES | MSG_SENDPAGE_NOPOLICY | MSG_SENDPAGE_DECRYPTED | \
+	 MSG_NO_SHARED_FRAGS | MSG_MACHO_UNIX_DGRAM)
 
 /* Setsockoptions(2) level. Thanks to BSD these must match IPPROTO_xxx */
 #define SOL_IP		0

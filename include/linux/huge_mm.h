@@ -7,6 +7,15 @@
 #include <linux/fs.h> /* only for vma_is_dax() */
 #include <linux/kobject.h>
 
+#if IS_ENABLED(CONFIG_BINFMT_MACHO)
+bool __darwin_mm_active(const struct mm_struct *mm);
+#else
+static inline bool __darwin_mm_active(const struct mm_struct *mm)
+{
+	return false;
+}
+#endif
+
 vm_fault_t do_huge_pmd_anonymous_page(struct vm_fault *vmf);
 int copy_huge_pmd(struct mm_struct *dst_mm, struct mm_struct *src_mm,
 		  pmd_t *dst_pmd, pmd_t *src_pmd, unsigned long addr,
@@ -327,11 +336,14 @@ unsigned long thp_vma_allowable_orders(struct vm_area_struct *vma,
 	 */
 	if (type != TVA_FORCED_COLLAPSE && vma_is_anonymous(vma)) {
 		unsigned long mask = READ_ONCE(huge_anon_orders_always);
+		bool madv = (vm_flags & VM_HUGEPAGE) ||
+			    (type == TVA_KHUGEPAGED &&
+			     unlikely(__darwin_mm_active(vma->vm_mm)));
 
-		if (vm_flags & VM_HUGEPAGE)
+		if (madv)
 			mask |= READ_ONCE(huge_anon_orders_madvise);
 		if (hugepage_global_always() ||
-		    ((vm_flags & VM_HUGEPAGE) && hugepage_global_enabled()))
+		    (madv && hugepage_global_enabled()))
 			mask |= READ_ONCE(huge_anon_orders_inherit);
 
 		orders &= mask;

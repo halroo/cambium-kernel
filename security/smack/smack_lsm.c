@@ -15,6 +15,7 @@
  *  Copyright (C) 2011 Intel Corporation.
  */
 
+#include <linux/ptrace.h>
 #include <linux/xattr.h>
 #include <linux/pagemap.h>
 #include <linux/mount.h>
@@ -929,7 +930,7 @@ static int smack_bprm_creds_for_exec(struct linux_binprm *bprm)
 		rc = 0;
 
 		rcu_read_lock();
-		tracer = ptrace_parent(current);
+		tracer = ptrace_parent(ptrace_exec_target(current));
 		if (likely(tracer != NULL))
 			rc = smk_ptrace_rule_check(tracer,
 						   isp->smk_task,

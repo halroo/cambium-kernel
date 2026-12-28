@@ -1610,6 +1610,104 @@ int security_path_chroot(const struct path *path)
 {
 	return call_int_hook(path_chroot, path);
 }
+
+int security_path_open_perm(const struct path *path, int acc_mode, int flag)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_open_perm, path, acc_mode, flag);
+}
+
+int security_path_getattr(const struct path *path)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_getattr, path);
+}
+EXPORT_SYMBOL(security_path_getattr);
+
+int security_path_access(const struct path *path, int mode)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_access, path, mode);
+}
+
+int security_path_readlink(const struct path *path)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_readlink, path);
+}
+
+int security_path_follow_link(const struct path *link, bool rcu)
+{
+	return call_int_hook(path_follow_link, link, rcu);
+}
+
+int security_path_getxattr(const struct path *path, const char *name)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_getxattr, path, name);
+}
+
+int security_path_listxattr(const struct path *path)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_listxattr, path);
+}
+
+int security_path_setxattr(const struct path *path, const char *name,
+			   const void *value, size_t size, int flags)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_setxattr, path, name, value, size, flags);
+}
+
+int security_path_removexattr(const struct path *path, const char *name)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_removexattr, path, name);
+}
+
+int security_path_utimes(const struct path *path)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_utimes, path);
+}
+
+int security_path_statfs(const struct path *path)
+{
+	if (unlikely(d_backing_inode(path->dentry) &&
+		     IS_PRIVATE(d_backing_inode(path->dentry))))
+		return 0;
+	return call_int_hook(path_statfs, path);
+}
+
+int security_path_automount(const struct path *path)
+{
+	return call_int_hook(path_automount, path);
+}
+EXPORT_SYMBOL(security_path_automount);
+
+int security_path_umount(const struct path *covered, int flags)
+{
+	return call_int_hook(path_umount, covered, flags);
+}
 #endif /* CONFIG_SECURITY_PATH */
 
 /**
@@ -3606,6 +3704,11 @@ int security_shm_shmat(struct kern_ipc_perm *shp,
 	return call_int_hook(shm_shmat, shp, shmaddr, shmflg);
 }
 
+int security_shm_shmdt(struct kern_ipc_perm *shp)
+{
+	return call_int_hook(shm_shmdt, shp);
+}
+
 /**
  * security_sem_alloc() - Allocate a sysv semaphore LSM blob
  * @sma: sysv ipc permission structure
@@ -4186,6 +4289,11 @@ EXPORT_SYMBOL(security_unix_may_send);
  *
  * Return: Returns 0 if permission is granted.
  */
+int security_socket_pre_create(int family, int type, int protocol)
+{
+	return call_int_hook(socket_pre_create, family, type, protocol);
+}
+
 int security_socket_create(int family, int type, int protocol, int kern)
 {
 	return call_int_hook(socket_create, family, type, protocol, kern);

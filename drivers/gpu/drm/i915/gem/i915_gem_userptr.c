@@ -399,7 +399,8 @@ static const struct drm_i915_gem_object_ops i915_gem_userptr_ops = {
 #endif
 
 static int
-probe_range(struct mm_struct *mm, unsigned long addr, unsigned long len)
+probe_range(struct mm_struct *mm, unsigned long addr, unsigned long len,
+	    bool readonly)
 {
 	VMA_ITERATOR(vmi, mm, addr);
 	struct vm_area_struct *vma;
@@ -412,6 +413,9 @@ probe_range(struct mm_struct *mm, unsigned long addr, unsigned long len)
 			break;
 
 		if (vma->vm_flags & (VM_PFNMAP | VM_MIXEDMAP))
+			break;
+
+		if (!readonly && !(vma->vm_flags & VM_WRITE))
 			break;
 
 		addr = vma->vm_end;
@@ -511,7 +515,8 @@ i915_gem_userptr_ioctl(struct drm_device *dev,
 		 * Check that the range pointed to represents real struct
 		 * pages and not iomappings (at this moment in time!)
 		 */
-		ret = probe_range(current->mm, args->user_ptr, args->user_size);
+		ret = probe_range(current->mm, args->user_ptr, args->user_size,
+				  !!(args->flags & I915_USERPTR_READ_ONLY));
 		if (ret)
 			return ret;
 	}

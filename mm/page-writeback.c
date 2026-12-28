@@ -25,6 +25,7 @@
 #include <linux/init.h>
 #include <linux/backing-dev.h>
 #include <linux/task_io_accounting_ops.h>
+#include <linux/darwin.h>
 #include <linux/mpage.h>
 #include <linux/rmap.h>
 #include <linux/percpu.h>
@@ -2624,6 +2625,7 @@ static void folio_account_dirtied(struct folio *folio,
 		wb_stat_mod(wb, WB_RECLAIMABLE, nr);
 		wb_stat_mod(wb, WB_DIRTIED, nr);
 		task_io_account_write(nr * PAGE_SIZE);
+		darwin_coalition_account_write(inode, nr * PAGE_SIZE, false);
 		current->nr_dirtied += nr;
 		__this_cpu_add(bdp_ratelimits, nr);
 
@@ -2637,6 +2639,7 @@ static void folio_account_dirtied(struct folio *folio,
  */
 void folio_account_cleaned(struct folio *folio, struct bdi_writeback *wb)
 {
+	struct address_space *mapping = folio_mapping(folio);
 	long nr = folio_nr_pages(folio);
 
 	lruvec_stat_mod_folio(folio, NR_FILE_DIRTY, -nr);
@@ -2645,6 +2648,8 @@ void folio_account_cleaned(struct folio *folio, struct bdi_writeback *wb)
 	zone_stat_mod_folio(folio, NR_ZONE_WRITE_PENDING, -nr);
 	wb_stat_mod(wb, WB_RECLAIMABLE, -nr);
 	task_io_account_cancelled_write(nr * PAGE_SIZE);
+	if (mapping)
+		darwin_coalition_account_write(mapping->host, nr * PAGE_SIZE, true);
 }
 
 /*

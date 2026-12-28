@@ -144,5 +144,8 @@ extern bool dm_is_verity_target(struct dm_target *ti);
 extern int dm_verity_get_mode(struct dm_target *ti);
 extern int dm_verity_get_root_digest(struct dm_target *ti, u8 **root_digest,
 				     unsigned int *digest_size);
+extern int dm_verity_peek_root_digest(struct dm_target *ti,
+				      const u8 **root_digest,
+				      unsigned int *digest_size);
 
 #endif /* DM_VERITY_H */

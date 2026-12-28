@@ -11,6 +11,7 @@
 
 #include <linux/pagewalk.h>
 #include <linux/hugetlb.h>
+#include <linux/darwin.h>
 #include <linux/shm.h>
 #include <linux/mman.h>
 #include <linux/fs.h>
@@ -517,6 +518,8 @@ static inline long change_pmd_range(struct mmu_gather *tlb,
 again:
 		next = pmd_addr_end(addr, end);
 
+		macho_unshare_pmd_tlb(tlb->mm, tlb, pmd, addr);
+
 		ret = change_pmd_prepare(vma, pmd, cp_flags);
 		if (ret) {
 			pages = ret;
@@ -868,14 +871,15 @@ fail:
 /*
  * pkey==-1 when doing a legacy mprotect()
  */
-static int do_mprotect_pkey(unsigned long start, size_t len,
-		unsigned long prot, int pkey)
+int do_mprotect_pkey(unsigned long start, size_t len,
+		unsigned long prot, int pkey, bool copy, bool set_maximum)
 {
 	unsigned long nstart, end, tmp, reqprot;
+	vm_flags_t max_flags = 0;
 	struct vm_area_struct *vma, *prev;
 	int error;
 	const int grows = prot & (PROT_GROWSDOWN|PROT_GROWSUP);
-	const bool rier = (current->personality & READ_IMPLIES_EXEC) &&
+	const bool rier = !copy && (current->personality & READ_IMPLIES_EXEC) &&
 				(prot & PROT_READ);
 	struct mmu_gather tlb;
 	struct vma_iterator vmi;
@@ -909,6 +913,19 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 	error = -EINVAL;
 	if ((pkey != -1) && !mm_pkey_is_allocated(current->mm, pkey))
 		goto out;
+
+	if (copy) {
+		error = macho_check_private_copy_range(current->mm, start, end, prot);
+		if (error)
+			goto out;
+		max_flags = VM_MAYWRITE;
+	}
+	if (set_maximum) {
+		max_flags = (calc_vm_prot_bits(reqprot, 0) & VM_ACCESS_FLAGS) << 4;
+		error = macho_check_mprotect_max_range(current->mm, start, end, max_flags);
+		if (error)
+			goto out;
+	}
 
 	vma_iter_init(&vmi, current->mm, start);
 	vma = vma_find(&vmi, end);
@@ -952,24 +969,56 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 			break;
 		}
 
-		/* Does the application expect PROT_READ to imply PROT_EXEC */
-		if (rier && vma_test(vma, VMA_MAYEXEC_BIT))
-			prot |= PROT_EXEC;
-
 		/*
 		 * Each mprotect() call explicitly passes r/w/x permissions.
 		 * If a permission is not passed to mprotect(), it must be
 		 * cleared from the VMA.
 		 */
 		mask_off_old_flags = VM_ACCESS_FLAGS | VM_FLAGS_CLEAR;
+#ifdef CONFIG_BINFMT_MACHO
+		/* VM_PROT_COPY replaces the mapping with a private COW view. */
+		if (copy)
+			mask_off_old_flags |= vma_flags_to_legacy(
+				mk_vma_flags(VMA_MACHO_RESILIENT_CODESIGN_BIT,
+					     VMA_MACHO_SHARED_PMD_BIT));
+		else if (!set_maximum)
+			mask_off_old_flags |= vma_flags_to_legacy(
+				mk_vma_flags(VMA_MACHO_SHARED_PMD_BIT));
+#endif
+		if (set_maximum) {
+			/* Keep current permissions that are still allowed by the new maximum. */
+			if (!vma_test(vma, VMA_READ_BIT))
+				prot &= ~PROT_READ;
+			if (!vma_test(vma, VMA_WRITE_BIT))
+				prot &= ~PROT_WRITE;
+			if (!vma_test(vma, VMA_EXEC_BIT))
+				prot &= ~PROT_EXEC;
+			mask_off_old_flags |= VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC;
+		} else if (rier && vma_test(vma, VMA_MAYEXEC_BIT)) {
+			prot |= PROT_EXEC;
+		}
 
 		new_vma_pkey = arch_override_mprotect_pkey(vma, prot, pkey);
-		newflags = calc_vm_prot_bits(prot, new_vma_pkey);
+		newflags = calc_vm_prot_bits(prot, new_vma_pkey) | max_flags;
 		newflags |= (vma->vm_flags & ~mask_off_old_flags);
+#ifdef CONFIG_BINFMT_MACHO
+		if ((newflags & VM_ACCESS_FLAGS) != (vma->vm_flags & VM_ACCESS_FLAGS))
+			newflags &= ~VM_MACHO_SHARED_PMD;
+		if ((vma->vm_flags & VM_MACHO_UNIXLIB) &&
+		    (!(newflags & VM_EXEC) || (newflags & VM_WRITE))) {
+			newflags &= ~VM_MACHO_UNIXLIB;
+			darwin_unixlib_vma_closed(vma->vm_mm);
+		}
+#endif
 		new_vma_flags = legacy_to_vma_flags(newflags);
 
 		/* newflags >> 4 shift VM_MAY% in place of VM_% */
 		if ((newflags & ~(newflags >> 4)) & VM_ACCESS_FLAGS) {
+			error = -EACCES;
+			break;
+		}
+
+		if (macho_mprotect_deny_wx(vma, newflags)) {
 			error = -EACCES;
 			break;
 		}
@@ -985,7 +1034,7 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 			break;
 		}
 
-		error = security_file_mprotect(vma, reqprot, prot);
+		error = security_file_mprotect(vma, set_maximum ? prot : reqprot, prot);
 		if (error)
 			break;
 
@@ -1020,7 +1069,7 @@ out:
 SYSCALL_DEFINE3(mprotect, unsigned long, start, size_t, len,
 		unsigned long, prot)
 {
-	return do_mprotect_pkey(start, len, prot, -1);
+	return do_mprotect_pkey(start, len, prot, -1, false, false);
 }
 
 #ifdef CONFIG_ARCH_HAS_PKEYS
@@ -1028,7 +1077,7 @@ SYSCALL_DEFINE3(mprotect, unsigned long, start, size_t, len,
 SYSCALL_DEFINE4(pkey_mprotect, unsigned long, start, size_t, len,
 		unsigned long, prot, int, pkey)
 {
-	return do_mprotect_pkey(start, len, prot, pkey);
+	return do_mprotect_pkey(start, len, prot, pkey, false, false);
 }
 
 SYSCALL_DEFINE2(pkey_alloc, unsigned long, flags, unsigned long, init_val)

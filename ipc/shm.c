@@ -47,6 +47,7 @@
 #include <linux/rhashtable.h>
 
 #include <linux/uaccess.h>
+#include <linux/darwin.h>
 
 #include "util.h"
 
@@ -851,6 +852,9 @@ SYSCALL_DEFINE3(shmget, key_t, key, size_t, size, int, shmflg)
 
 static inline unsigned long copy_shmid_to_user(void __user *buf, struct shmid64_ds *in, int version)
 {
+	if (darwin_sysv_ipc())
+		return darwin_sysv_copy_shmid_to_user(buf, in);
+
 	switch (version) {
 	case IPC_64:
 		return copy_to_user(buf, in, sizeof(*in));
@@ -878,6 +882,9 @@ static inline unsigned long copy_shmid_to_user(void __user *buf, struct shmid64_
 static inline unsigned long
 copy_shmid_from_user(struct shmid64_ds *out, void __user *buf, int version)
 {
+	if (darwin_sysv_ipc())
+		return darwin_sysv_copy_shmid_from_user(out, buf);
+
 	switch (version) {
 	case IPC_64:
 		if (copy_from_user(out, buf, sizeof(*out)))
@@ -1087,6 +1094,10 @@ static int shmctl_stat(struct ipc_namespace *ns, int shmid,
 		}
 	}
 
+	err = security_shm_shmctl(&shp->shm_perm, cmd);
+	if (err)
+		goto out_unlock;
+
 	/*
 	 * Semantically SHM_STAT_ANY ought to be identical to
 	 * that functionality provided by the /proc/sysvipc/
@@ -1101,10 +1112,6 @@ static int shmctl_stat(struct ipc_namespace *ns, int shmid,
 		if (ipcperms(ns, &shp->shm_perm, S_IRUGO))
 			goto out_unlock;
 	}
-
-	err = security_shm_shmctl(&shp->shm_perm, cmd);
-	if (err)
-		goto out_unlock;
 
 	ipc_lock_object(&shp->shm_perm);
 
@@ -1570,12 +1577,12 @@ long do_shmat(int shmid, char __user *shmaddr, int shmflg,
 		goto out_unlock;
 	}
 
-	err = -EACCES;
-	if (ipcperms(ns, &shp->shm_perm, acc_mode))
-		goto out_unlock;
-
 	err = security_shm_shmat(&shp->shm_perm, shmaddr, shmflg);
 	if (err)
+		goto out_unlock;
+
+	err = -EACCES;
+	if (ipcperms(ns, &shp->shm_perm, acc_mode))
 		goto out_unlock;
 
 	ipc_lock_object(&shp->shm_perm);
@@ -1761,6 +1768,10 @@ long ksys_shmdt(char __user *shmaddr)
 		if ((vma->vm_ops == &shm_vm_ops) &&
 			(vma->vm_start - addr)/PAGE_SIZE == vma->vm_pgoff) {
 
+			retval = security_shm_shmdt(NULL);
+			if (retval)
+				break;
+
 			/*
 			 * Record the file of the shm segment being
 			 * unmapped.  With mremap(), someone could place
@@ -1807,8 +1818,9 @@ long ksys_shmdt(char __user *shmaddr)
 	 * given
 	 */
 	if (vma && vma->vm_start == addr && vma->vm_ops == &shm_vm_ops) {
-		do_munmap(mm, vma->vm_start, vma->vm_end - vma->vm_start, NULL);
-		retval = 0;
+		retval = security_shm_shmdt(NULL);
+		if (!retval)
+			do_munmap(mm, vma->vm_start, vma->vm_end - vma->vm_start, NULL);
 	}
 
 #endif

@@ -88,6 +88,7 @@
 #include <linux/slab.h>
 #include <linux/xattr.h>
 #include <linux/nospec.h>
+#include <linux/darwin.h>
 #include <linux/indirect_call_wrapper.h>
 #include <linux/io_uring/net.h>
 
@@ -99,6 +100,7 @@
 #include <net/cls_cgroup.h>
 
 #include <net/sock.h>
+#include <net/inet_sock.h>
 #include <linux/netfilter.h>
 
 #include <linux/if_tun.h>
@@ -342,6 +344,9 @@ static struct inode *sock_alloc_inode(struct super_block *sb)
 	si->socket.ops = NULL;
 	si->socket.sk = NULL;
 	si->socket.file = NULL;
+#ifdef CONFIG_BINFMT_MACHO
+	si->socket.darwin_sock = NULL;
+#endif
 
 	return &si->vfs_inode;
 }
@@ -350,6 +355,7 @@ static void sock_evict_inode(struct inode *inode)
 {
 	struct sockfs_inode *si = SOCKFS_I(inode);
 
+	darwin_socket_free(&si->socket);
 	simple_xattrs_free(&sockfs_xa_cache, &si->xattrs, NULL);
 	clear_inode(inode);
 }
@@ -812,7 +818,14 @@ static int __sock_sendmsg(struct socket *sock, struct msghdr *msg)
 	int err = security_socket_sendmsg(sock, msg,
 					  msg_data_left(msg));
 
-	return err ?: sock_sendmsg_nosec(sock, msg);
+	if (err)
+		return err;
+	/* Darwin checks destination policy before rejecting a connected UDP sendto. */
+	if (unlikely(msg->msg_name && darwin_bsd_dispatch()) &&
+	    sock->sk && sk_is_udp(sock->sk) &&
+	    inet_sk_state_load(sock->sk) == TCP_ESTABLISHED)
+		return -EISCONN;
+	return sock_sendmsg_nosec(sock, msg);
 }
 
 /**
@@ -1195,7 +1208,7 @@ int kernel_recvmsg(struct socket *sock, struct msghdr *msg,
 {
 	msg->msg_control_is_user = false;
 	iov_iter_kvec(&msg->msg_iter, ITER_DEST, vec, num, size);
-	return sock_recvmsg(sock, msg, flags);
+	return sock_recvmsg(sock, msg, flags | MSG_DARWIN_SOCK_READ);
 }
 EXPORT_SYMBOL(kernel_recvmsg);
 
@@ -1239,7 +1252,7 @@ static ssize_t sock_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (!iov_iter_count(to))	/* Match SYS5 behaviour */
 		return 0;
 
-	res = sock_recvmsg(sock, &msg, msg.msg_flags);
+	res = sock_recvmsg(sock, &msg, msg.msg_flags | MSG_DARWIN_SOCK_READ);
 	*to = msg.msg_iter;
 	return res;
 }
@@ -1767,6 +1780,10 @@ static struct socket *__sys_socket_create(int family, int type, int protocol)
 	if ((type & ~SOCK_TYPE_MASK) & ~(SOCK_CLOEXEC | SOCK_NONBLOCK))
 		return ERR_PTR(-EINVAL);
 	type &= SOCK_TYPE_MASK;
+
+	retval = security_socket_pre_create(family, type, protocol);
+	if (retval)
+		return ERR_PTR(retval);
 
 	retval = sock_create(family, type, protocol, &sock);
 	if (retval < 0)
@@ -2326,6 +2343,7 @@ int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags,
 	if (unlikely(!sock))
 		return -ENOTSOCK;
 
+	flags &= ~MSG_DARWIN_SOCK_READ;
 	if (sock->file->f_flags & O_NONBLOCK)
 		flags |= MSG_DONTWAIT;
 	err = sock_recvmsg(sock, &msg, flags);
@@ -2706,7 +2724,8 @@ static int ____sys_sendmsg(struct socket *sock, struct msghdr *msg_sys,
 	if (used_address && msg_sys->msg_name &&
 	    used_address->name_len == msg_sys->msg_namelen &&
 	    !memcmp(&used_address->name, msg_sys->msg_name,
-		    used_address->name_len)) {
+		    used_address->name_len) &&
+	    !darwin_bsd_dispatch()) {
 		err = sock_sendmsg_nosec(sock, msg_sys);
 		goto out_freectl;
 	}
@@ -2924,6 +2943,7 @@ static int ____sys_recvmsg(struct socket *sock, struct msghdr *msg_sys,
 	/* We assume all kernel code knows the size of sockaddr_storage */
 	msg_sys->msg_namelen = 0;
 
+	flags &= ~MSG_DARWIN_SOCK_READ;
 	if (sock->file->f_flags & O_NONBLOCK)
 		flags |= MSG_DONTWAIT;
 

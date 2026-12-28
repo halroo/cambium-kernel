@@ -46,6 +46,7 @@
 #include <linux/export.h>
 #include <linux/spinlock.h>
 #include <linux/sockios.h>
+#include <linux/darwin.h>
 #include <linux/socket.h>
 #include <linux/in.h>
 #include <linux/mroute.h>
@@ -405,6 +406,7 @@ static int raw_send_hdrinc(struct sock *sk, struct flowi4 *fl4,
 			iph->saddr = fl4->saddr;
 		iph->check   = 0;
 		iph->tot_len = htons(length);
+		darwin_raw_send_hdrinc(iph);
 		if (!iph->id)
 			ip_select_ident(net, skb, NULL);
 
@@ -767,15 +769,20 @@ static int raw_recvmsg(struct sock *sk, struct msghdr *msg, size_t len,
 	if (!skb)
 		goto out;
 
-	copied = skb->len;
-	if (len < copied) {
-		msg->msg_flags |= MSG_TRUNC;
-		copied = len;
-	}
+	if (darwin_raw_recvmsg(sk, skb, msg, len, &copied, &err)) {
+		if (err)
+			goto done;
+	} else {
+		copied = skb->len;
+		if (len < copied) {
+			msg->msg_flags |= MSG_TRUNC;
+			copied = len;
+		}
 
-	err = skb_copy_datagram_msg(skb, 0, msg, copied);
-	if (err)
-		goto done;
+		err = skb_copy_datagram_msg(skb, 0, msg, copied);
+		if (err)
+			goto done;
+	}
 
 	sock_recv_cmsgs(msg, sk, skb);
 

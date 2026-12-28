@@ -108,6 +108,10 @@ struct backlight_ops {
 	unsigned int options;
 
 #define BL_CORE_SUSPENDRESUME	(1 << 0)
+/* A board-level provider controls the system's sole internal panel, even
+ * when the panel is muxed between GPUs and is not its device parent.
+ */
+#define BL_CORE_SYSTEM_PANEL	(1 << 1)
 
 	/**
 	 * @update_status: Operation called when properties have changed.
@@ -388,6 +392,8 @@ void devm_backlight_device_unregister(struct device *dev,
 				      struct backlight_device *bd);
 void backlight_force_update(struct backlight_device *bd,
 			    enum backlight_update_reason reason);
+struct backlight_device *backlight_device_get_for_panel(struct device *connector, bool sole_panel);
+int backlight_device_get_actual_brightness(struct backlight_device *bd);
 struct backlight_device *backlight_device_get_by_name(const char *name);
 struct backlight_device *backlight_device_get_by_type(enum backlight_type type);
 int backlight_device_set_brightness(struct backlight_device *bd,

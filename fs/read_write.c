@@ -11,6 +11,7 @@
 #include <linux/fcntl.h>
 #include <linux/file.h>
 #include <linux/uio.h>
+#include <linux/darwin.h>
 #include <linux/fsnotify.h>
 #include <linux/security.h>
 #include <linux/export.h>
@@ -664,6 +665,16 @@ ssize_t kernel_write(struct file *file, const void *buf, size_t count,
 }
 EXPORT_SYMBOL(kernel_write);
 
+static void notify_written(struct file *file)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	/* FWASWRITTEN belongs to the open file description, across dup and fork. */
+	if (!READ_ONCE(file->f_darwin_was_written))
+		WRITE_ONCE(file->f_darwin_was_written, true);
+#endif
+	fsnotify_modify(file);
+}
+
 ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_t *pos)
 {
 	ssize_t ret;
@@ -688,7 +699,7 @@ ssize_t vfs_write(struct file *file, const char __user *buf, size_t count, loff_
 	else
 		ret = -EINVAL;
 	if (ret > 0) {
-		fsnotify_modify(file);
+		notify_written(file);
 		add_wchar(current, ret);
 	}
 	inc_syscw(current);
@@ -725,13 +736,19 @@ SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
 	return ksys_read(fd, buf, count);
 }
 
-ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
+ssize_t do_write(unsigned int fd, const char __user *buf, size_t count,
+		 const u64 *guard)
 {
-	CLASS(fd_pos, f)(fd);
+	struct darwin_fd_guard fd_guard = {};
+	CLASS(fd_pos_guard, f)(fd, &fd_guard);
 	ssize_t ret = -EBADF;
 
 	if (!fd_empty(f)) {
 		loff_t pos, *ppos = file_ppos(fd_file(f));
+
+		ret = darwin_write_guard(fd_file(f), &fd_guard, guard);
+		if (ret)
+			return ret;
 		if (ppos) {
 			pos = *ppos;
 			ppos = &pos;
@@ -742,6 +759,11 @@ ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
 	}
 
 	return ret;
+}
+
+ssize_t ksys_write(unsigned int fd, const char __user *buf, size_t count)
+{
+	return do_write(fd, buf, count, NULL);
 }
 
 SYSCALL_DEFINE3(write, unsigned int, fd, const char __user *, buf,
@@ -783,13 +805,19 @@ COMPAT_SYSCALL_DEFINE5(pread64, unsigned int, fd, char __user *, buf,
 ssize_t ksys_pwrite64(unsigned int fd, const char __user *buf,
 		      size_t count, loff_t pos)
 {
+	int error;
+
 	if (pos < 0)
 		return -EINVAL;
 
-	CLASS(fd, f)(fd);
+	struct darwin_fd_guard fd_guard = {};
+	CLASS(fd_guard, f)(fd, &fd_guard);
 	if (fd_empty(f))
 		return -EBADF;
 
+	error = darwin_write_guard(fd_file(f), &fd_guard, NULL);
+	if (error)
+		return error;
 	if (fd_file(f)->f_mode & FMODE_PWRITE)
 		return vfs_write(fd_file(f), buf, count, &pos);
 
@@ -981,7 +1009,7 @@ ssize_t vfs_iter_write(struct file *file, struct iov_iter *iter, loff_t *ppos,
 	file_start_write(file);
 	ret = do_iter_readv_writev(file, iter, ppos, WRITE, flags);
 	if (ret > 0)
-		fsnotify_modify(file);
+		notify_written(file);
 	file_end_write(file);
 
 	return ret;
@@ -1059,7 +1087,7 @@ static ssize_t vfs_writev(struct file *file, const struct iovec __user *vec,
 	else
 		ret = do_loop_readv_writev(file, &iter, pos, WRITE, flags);
 	if (ret > 0)
-		fsnotify_modify(file);
+		notify_written(file);
 	file_end_write(file);
 out:
 	kfree(iov);
@@ -1089,14 +1117,19 @@ static ssize_t do_readv(unsigned long fd, const struct iovec __user *vec,
 	return ret;
 }
 
-static ssize_t do_writev(unsigned long fd, const struct iovec __user *vec,
-			 unsigned long vlen, rwf_t flags)
+ssize_t do_writev_guarded(unsigned long fd, const struct iovec __user *vec,
+			  unsigned long vlen, rwf_t flags, const u64 *guard)
 {
-	CLASS(fd_pos, f)(fd);
+	struct darwin_fd_guard fd_guard = {};
+	CLASS(fd_pos_guard, f)(fd, &fd_guard);
 	ssize_t ret = -EBADF;
 
 	if (!fd_empty(f)) {
 		loff_t pos, *ppos = file_ppos(fd_file(f));
+
+		ret = darwin_write_guard(fd_file(f), &fd_guard, guard);
+		if (ret)
+			return ret;
 		if (ppos) {
 			pos = *ppos;
 			ppos = &pos;
@@ -1110,6 +1143,12 @@ static ssize_t do_writev(unsigned long fd, const struct iovec __user *vec,
 		add_wchar(current, ret);
 	inc_syscw(current);
 	return ret;
+}
+
+static ssize_t do_writev(unsigned long fd, const struct iovec __user *vec,
+			 unsigned long vlen, rwf_t flags)
+{
+	return do_writev_guarded(fd, vec, vlen, flags, NULL);
 }
 
 static inline loff_t pos_from_hilo(unsigned long high, unsigned long low)
@@ -1147,8 +1186,12 @@ static ssize_t do_pwritev(unsigned long fd, const struct iovec __user *vec,
 	if (pos < 0)
 		return -EINVAL;
 
-	CLASS(fd, f)(fd);
+	struct darwin_fd_guard fd_guard = {};
+	CLASS(fd_guard, f)(fd, &fd_guard);
 	if (!fd_empty(f)) {
+		ret = darwin_write_guard(fd_file(f), &fd_guard, NULL);
+		if (ret)
+			return ret;
 		ret = -ESPIPE;
 		if (fd_file(f)->f_mode & FMODE_PWRITE)
 			ret = vfs_writev(fd_file(f), vec, vlen, &pos, flags);

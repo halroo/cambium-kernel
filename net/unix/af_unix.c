@@ -79,6 +79,7 @@
 
 #include <linux/bpf-cgroup.h>
 #include <linux/btf_ids.h>
+#include <linux/darwin.h>
 #include <linux/dcache.h>
 #include <linux/errno.h>
 #include <linux/fcntl.h>
@@ -2092,6 +2093,8 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
 {
 	struct sock *sk = sock->sk, *other = NULL;
 	struct unix_sock *u = unix_sk(sk);
+	bool macho_dgram = msg->msg_flags & MSG_MACHO_UNIX_DGRAM;
+	bool darwin = darwin_bsd_dispatch();
 	struct scm_cookie scm;
 	struct sk_buff *skb;
 	int data_len = 0;
@@ -2109,6 +2112,15 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
 	}
 
 	if (msg->msg_namelen) {
+		if (darwin) {
+			/* XNU tests the sender's peer before looking up the named destination. */
+			unix_state_lock(sk);
+			if (unix_peer(sk))
+				err = -EISCONN;
+			unix_state_unlock(sk);
+			if (err)
+				goto out;
+		}
 		err = unix_validate_addr(msg->msg_name, msg->msg_namelen);
 		if (err)
 			goto out;
@@ -2141,11 +2153,15 @@ static int unix_dgram_sendmsg(struct socket *sock, struct msghdr *msg,
 		BUILD_BUG_ON(SKB_MAX_ALLOC < PAGE_SIZE);
 	}
 
+	/* Linux charges queued packets to the sender until the peer reads them. */
 	skb = sock_alloc_send_pskb(sk, len - data_len, data_len,
-				   msg->msg_flags & MSG_DONTWAIT, &err,
+				   macho_dgram || (msg->msg_flags & MSG_DONTWAIT), &err,
 				   PAGE_ALLOC_COSTLY_ORDER);
-	if (!skb)
+	if (!skb) {
+		if (macho_dgram && err == -EAGAIN)
+			err = -ENOBUFS;
 		goto out;
+	}
 
 	err = unix_scm_to_skb(&scm, skb, true);
 	if (err < 0)
@@ -2171,7 +2187,7 @@ lookup:
 	} else {
 		other = unix_peer_get(sk);
 		if (!other) {
-			err = -ENOTCONN;
+			err = darwin ? -EDESTADDRREQ : -ENOTCONN;
 			goto out_free;
 		}
 	}
@@ -2260,6 +2276,11 @@ restart_locked:
 	if (other != sk &&
 	    unlikely(unix_peer(other) != sk &&
 	    unix_recvq_full_lockless(other))) {
+		/* Darwin reports receive queue overflow without waiting. */
+		if (macho_dgram) {
+			err = -ENOBUFS;
+			goto out_unlock;
+		}
 		if (timeo) {
 			timeo = unix_wait_for_peer(other, timeo);
 

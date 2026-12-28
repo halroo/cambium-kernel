@@ -13,6 +13,8 @@ source "kernel/Kconfig.freezer"
 
 source "fs/Kconfig.binfmt"
 
+source "darwin/Kconfig"
+
 source "mm/Kconfig"
 
 source "net/Kconfig"

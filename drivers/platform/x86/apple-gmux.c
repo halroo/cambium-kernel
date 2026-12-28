@@ -351,7 +351,7 @@ static int gmux_update_status(struct backlight_device *bd)
 }
 
 static const struct backlight_ops gmux_bl_ops = {
-	.options = BL_CORE_SUSPENDRESUME,
+	.options = BL_CORE_SUSPENDRESUME | BL_CORE_SYSTEM_PANEL,
 	.get_brightness = gmux_get_brightness,
 	.update_status = gmux_update_status,
 };
@@ -468,16 +468,53 @@ static void gmux_write_switch_state(struct apple_gmux_data *gmux_data)
 		gmux_write8(gmux_data, GMUX_PORT_SWITCH_EXTERNAL, 3);
 }
 
+/* The low bit of the display selector is the GPU actually driving the
+ * panel. DDC and external outputs have independent selectors.
+ */
+static int gmux_panel_owner(void)
+{
+	u8 selector = gmux_read8(apple_gmux_data, GMUX_PORT_SWITCH_DISPLAY);
+
+	if (selector == 0xff)
+		return -EIO;
+	return selector & 1 ? VGA_SWITCHEROO_DIS : VGA_SWITCHEROO_IGD;
+}
+
+static int gmux_program_switch_state(struct apple_gmux_data *gmux_data)
+{
+	int owner;
+
+	gmux_write_switch_state(gmux_data);
+	owner = gmux_panel_owner();
+	if (owner < 0)
+		return owner;
+	return owner == gmux_data->switch_state_display ? 0 : -EIO;
+}
+
 static int gmux_switchto(enum vga_switcheroo_client_id id)
 {
+	enum vga_switcheroo_client_id old_ddc = apple_gmux_data->switch_state_ddc;
+	enum vga_switcheroo_client_id old_display = apple_gmux_data->switch_state_display;
+	enum vga_switcheroo_client_id old_external = apple_gmux_data->switch_state_external;
+	int ret;
+
 	apple_gmux_data->switch_state_ddc = id;
 	apple_gmux_data->switch_state_display = id;
 	if (apple_gmux_data->external_switchable)
 		apple_gmux_data->switch_state_external = id;
 
-	gmux_write_switch_state(apple_gmux_data);
-
-	return 0;
+	ret = gmux_program_switch_state(apple_gmux_data);
+	if (ret) {
+		/* A write may have reached only some selectors. Restore all three
+		 * before the caller restores console, audio and PCI runtime state.
+		 */
+		apple_gmux_data->switch_state_ddc = old_ddc;
+		apple_gmux_data->switch_state_display = old_display;
+		apple_gmux_data->switch_state_external = old_external;
+		if (gmux_program_switch_state(apple_gmux_data))
+			pr_warn_ratelimited("Could not verify the previous panel route\n");
+	}
+	return ret;
 }
 
 static int gmux_switch_ddc(enum vga_switcheroo_client_id id)
@@ -764,12 +801,18 @@ static int gmux_resume(struct device *dev)
 {
 	struct pnp_dev *pnp = to_pnp_dev(dev);
 	struct apple_gmux_data *gmux_data = pnp_get_drvdata(pnp);
+	int ret;
 
 	gmux_enable_interrupts(gmux_data);
-	gmux_write_switch_state(gmux_data);
-	if (gmux_data->power_state == VGA_SWITCHEROO_OFF)
-		gmux_set_discrete_state(gmux_data, gmux_data->power_state);
-	return 0;
+	ret = gmux_program_switch_state(gmux_data);
+	if (!ret && gmux_data->power_state == VGA_SWITCHEROO_OFF) {
+		if (gmux_data->switch_state_display == VGA_SWITCHEROO_DIS)
+			ret = -EBUSY;
+		else
+			ret = gmux_set_discrete_state(gmux_data, VGA_SWITCHEROO_OFF);
+	}
+	vga_switcheroo_refresh_panel_route();
+	return ret;
 }
 
 static int is_thunderbolt(struct device *dev, void *data)
@@ -952,8 +995,8 @@ get_version:
 	 *
 	 * Pre-retina MacBook Pros can switch the panel's DDC separately.
 	 */
-	ret = vga_switcheroo_register_handler(gmux_data->config->gmux_handler,
-			gmux_data->config->handler_flags);
+	ret = vga_switcheroo_register_panel_mux(gmux_data->config->gmux_handler,
+			gmux_data->config->handler_flags, gmux_panel_owner);
 	if (ret) {
 		pr_err("Failed to register vga_switcheroo handler\n");
 		goto err_register_handler;

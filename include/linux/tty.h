@@ -304,6 +304,12 @@ struct tty_file_private {
  * @TTY_LDISC_HALTED:
  *	Line discipline for this TTY was stopped. No work should be queued to
  *	this ldisc.
+ *
+ * @TTY_DARWIN_PTY:
+ *	Unix98 master allocated by the Darwin syscall ABI.
+ *
+ * @TTY_PTY_SLAVE_OPENED:
+ *	At least one open of this PTY master's slave has succeeded.
  */
 enum tty_struct_flags {
 	TTY_THROTTLED,
@@ -318,6 +324,8 @@ enum tty_struct_flags {
 	TTY_HUPPING,
 	TTY_LDISC_CHANGING,
 	TTY_LDISC_HALTED,
+	TTY_DARWIN_PTY,
+	TTY_PTY_SLAVE_OPENED,
 };
 
 static inline bool tty_io_nonblock(struct tty_struct *tty, struct file *file)

@@ -369,15 +369,13 @@ static int ipc_check_perms(struct ipc_namespace *ns,
 {
 	int err;
 
+	err = ops->associate(ipcp, params->flg);
+	if (err)
+		return err;
 	if (ipcperms(ns, ipcp, params->flg))
-		err = -EACCES;
-	else {
-		err = ops->associate(ipcp, params->flg);
-		if (!err)
-			err = ipcp->id;
-	}
+		return -EACCES;
 
-	return err;
+	return ipcp->id;
 }
 
 /**

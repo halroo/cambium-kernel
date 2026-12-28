@@ -26,6 +26,7 @@
 #include <linux/blkdev.h>
 #include <linux/memcontrol.h>
 #include <linux/rhashtable.h>
+#include <linux/darwin.h>
 #include <linux/mount.h>
 #include <linux/security.h>
 #include <linux/writeback.h>		/* for the emergency remount stuff */
@@ -47,6 +48,33 @@ static int thaw_super_locked(struct super_block *sb, enum freeze_holder who,
 
 static LIST_HEAD(super_blocks);
 static DEFINE_SPINLOCK(sb_lock);
+
+/* The filesystem writes a NUL-terminated label into a FSLABEL_MAX buffer. */
+int vfs_get_fslabel(const struct path *path, char *label)
+{
+	struct super_block *sb = path->mnt->mnt_sb;
+
+	if (!sb->s_op->get_fslabel)
+		return -EOPNOTSUPP;
+	return sb->s_op->get_fslabel(sb, label);
+}
+
+int vfs_set_fslabel(const struct path *path, const char *label)
+{
+	struct super_block *sb = path->mnt->mnt_sb;
+	int error;
+
+	if (!sb->s_op->set_fslabel)
+		return -EOPNOTSUPP;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	error = mnt_want_write(path->mnt);
+	if (error)
+		return error;
+	error = sb->s_op->set_fslabel(sb, label);
+	mnt_drop_write(path->mnt);
+	return error;
+}
 
 static char *sb_writers_name[SB_FREEZE_LEVELS] = {
 	"sb_writers",
@@ -285,6 +313,7 @@ static void destroy_super_work(struct work_struct *work)
 	put_user_ns(s->s_user_ns);
 	/* Only an unregistered entry is still owned by the superblock. */
 	kfree(s->s_super_dev);
+	darwin_sb_free(s);
 	kfree(s->s_subtype);
 	for (int i = 0; i < SB_FREEZE_LEVELS; i++)
 		percpu_free_rwsem(&s->s_writers.rw_sem[i]);
@@ -400,6 +429,8 @@ static struct super_block *alloc_super(struct file_system_type *type, int flags,
 		goto fail;
 	s->s_super_dev = super_dev_alloc(0, s);
 	if (!s->s_super_dev)
+		goto fail;
+	if (darwin_sb_init(s, type->name))
 		goto fail;
 
 	s->s_min_writeback_pages = MIN_WRITEBACK_PAGES;

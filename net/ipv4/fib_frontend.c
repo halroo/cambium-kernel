@@ -498,8 +498,9 @@ static int put_rtax(struct nlattr *mx, int len, int type, u32 value)
 }
 
 static int rtentry_to_fib_config(struct net *net, int cmd, struct rtentry *rt,
-				 struct fib_config *cfg)
+				 int ifindex, struct fib_config *cfg)
 {
+	struct net_device *dev = NULL;
 	__be32 addr;
 	int plen;
 
@@ -553,9 +554,13 @@ static int rtentry_to_fib_config(struct net *net, int cmd, struct rtentry *rt,
 	cfg->fc_scope = RT_SCOPE_NOWHERE;
 	cfg->fc_type = RTN_UNICAST;
 
-	if (rt->rt_dev) {
+	if (ifindex) {
+		/* The caller holds rtnl_net_lock() through the FIB update. */
+		dev = __dev_get_by_index(net, ifindex);
+		if (!dev)
+			return -ENODEV;
+	} else if (rt->rt_dev) {
 		char *colon;
-		struct net_device *dev;
 		char devname[IFNAMSIZ];
 
 		if (copy_from_user(devname, rt->rt_dev, IFNAMSIZ-1))
@@ -568,8 +573,6 @@ static int rtentry_to_fib_config(struct net *net, int cmd, struct rtentry *rt,
 		dev = __dev_get_by_name(net, devname);
 		if (!dev)
 			return -ENODEV;
-		cfg->fc_oif = dev->ifindex;
-		cfg->fc_table = l3mdev_fib_table(dev);
 		if (colon) {
 			const struct in_ifaddr *ifa;
 			struct in_device *in_dev;
@@ -589,6 +592,10 @@ static int rtentry_to_fib_config(struct net *net, int cmd, struct rtentry *rt,
 				return -ENODEV;
 			cfg->fc_prefsrc = ifa->ifa_local;
 		}
+	}
+	if (dev) {
+		cfg->fc_oif = dev->ifindex;
+		cfg->fc_table = l3mdev_fib_table(dev);
 	}
 
 	addr = sk_extract_addr(&rt->rt_gateway);
@@ -643,7 +650,8 @@ static int rtentry_to_fib_config(struct net *net, int cmd, struct rtentry *rt,
  * Handle IP routing ioctl calls.
  * These are used to manipulate the routing tables
  */
-int ip_rt_ioctl(struct net *net, unsigned int cmd, struct rtentry *rt)
+static int ip_rt_apply(struct net *net, unsigned int cmd, struct rtentry *rt,
+		       int ifindex)
 {
 	struct fib_config cfg;
 	int err;
@@ -655,7 +663,7 @@ int ip_rt_ioctl(struct net *net, unsigned int cmd, struct rtentry *rt)
 			return -EPERM;
 
 		rtnl_net_lock(net);
-		err = rtentry_to_fib_config(net, cmd, rt, &cfg);
+		err = rtentry_to_fib_config(net, cmd, rt, ifindex, &cfg);
 		if (err == 0) {
 			struct fib_table *tb;
 
@@ -682,6 +690,20 @@ int ip_rt_ioctl(struct net *net, unsigned int cmd, struct rtentry *rt)
 		return err;
 	}
 	return -EINVAL;
+}
+
+int ip_rt_ioctl(struct net *net, unsigned int cmd, struct rtentry *rt)
+{
+	return ip_rt_apply(net, cmd, rt, 0);
+}
+
+/* Kernel routing clients supply an output index, never a user device name. */
+int ip_rt_ioctl_ifindex(struct net *net, unsigned int cmd, struct rtentry *rt,
+			int ifindex)
+{
+	if (ifindex < 0 || rt->rt_dev)
+		return -EINVAL;
+	return ip_rt_apply(net, cmd, rt, ifindex);
 }
 
 const struct nla_policy rtm_ipv4_policy[RTA_MAX + 1] = {

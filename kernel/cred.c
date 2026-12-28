@@ -15,6 +15,7 @@
 #include <linux/key.h>
 #include <linux/keyctl.h>
 #include <linux/init_task.h>
+#include <linux/darwin.h>
 #include <linux/security.h>
 #include <linux/binfmts.h>
 #include <linux/cn_proc.h>
@@ -107,6 +108,7 @@ void exit_creds(struct task_struct *tsk)
 		put_cred(cred);
 	}
 
+	darwin_cred_exit(tsk);
 #ifdef CONFIG_KEYS_REQUEST_CACHE
 	key_put(tsk->cached_requested_key);
 	tsk->cached_requested_key = NULL;
@@ -162,24 +164,8 @@ error:
 	return NULL;
 }
 
-/**
- * prepare_creds - Prepare a new set of credentials for modification
- *
- * Prepare a new set of task credentials for modification.  A task's creds
- * shouldn't generally be modified directly, therefore this function is used to
- * prepare a new copy, which the caller then modifies and then commits by
- * calling commit_creds().
- *
- * Preparation involves making a copy of the objective creds for modification.
- *
- * Returns a pointer to the new creds-to-be if successful, NULL otherwise.
- *
- * Call commit_creds() or abort_creds() to clean up.
- */
-struct cred *prepare_creds(void)
+struct cred *prepare_creds_from(const struct cred *old)
 {
-	struct task_struct *task = current;
-	const struct cred *old;
 	struct cred *new;
 
 	new = kmem_cache_alloc(cred_jar, GFP_KERNEL);
@@ -188,7 +174,6 @@ struct cred *prepare_creds(void)
 
 	kdebug("prepare_creds() alloc %p", new);
 
-	old = task->cred;
 	memcpy(new, old, sizeof(struct cred));
 
 	new->non_rcu = 0;
@@ -220,6 +205,18 @@ struct cred *prepare_creds(void)
 error:
 	abort_creds(new);
 	return NULL;
+}
+
+/**
+ * prepare_creds - Prepare a new set of credentials for modification
+ *
+ * Copy the current task's credentials for subsequent modification. The
+ * caller releases the result with commit_creds() or abort_creds(). Returns
+ * NULL if the credentials could not be allocated or prepared.
+ */
+struct cred *prepare_creds(void)
+{
+	return prepare_creds_from(current_cred());
 }
 EXPORT_SYMBOL(prepare_creds);
 
@@ -265,6 +262,7 @@ int copy_creds(struct task_struct *p, u64 clone_flags)
 	struct cred *new;
 	int ret;
 
+	darwin_cred_copy(p, clone_flags);
 #ifdef CONFIG_KEYS_REQUEST_CACHE
 	p->cached_requested_key = NULL;
 #endif
@@ -351,21 +349,7 @@ static bool cred_cap_issubset(const struct cred *set, const struct cred *subset)
 	return false;
 }
 
-/**
- * commit_creds - Install new credentials upon the current task
- * @new: The credentials to be assigned
- *
- * Install a new set of credentials to the current task, using RCU to replace
- * the old set.  Both the objective and the subjective credentials pointers are
- * updated.  This function may not be called if the subjective credentials are
- * in an overridden state.
- *
- * This function eats the caller's reference to the new credentials.
- *
- * Always returns 0 thus allowing this function to be tail-called at the end
- * of, say, sys_setgid().
- */
-int commit_creds(struct cred *new)
+static int __commit_creds(struct cred *new, bool process_change)
 {
 	struct task_struct *task = current;
 	const struct cred *old = task->real_cred;
@@ -385,7 +369,7 @@ int commit_creds(struct cred *new)
 	    !gid_eq(old->fsgid, new->fsgid) ||
 	    !cred_cap_issubset(old, new)) {
 		/* mm-less tasks share init_task's exec_state */
-		if (task->mm)
+		if (task->mm && process_change)
 			task_exec_state_set_dumpable(suid_dumpable);
 		task->pdeath_signal = 0;
 		/*
@@ -413,6 +397,7 @@ int commit_creds(struct cred *new)
 	if (new->user != old->user || new->user_ns != old->user_ns)
 		inc_rlimit_ucounts(new->ucounts, UCOUNT_RLIMIT_NPROC, 1);
 
+	darwin_cred_note_commit(task, old, new, process_change);
 	rcu_assign_pointer(task->real_cred, new);
 	rcu_assign_pointer(task->cred, new);
 	if (new->user != old->user || new->user_ns != old->user_ns)
@@ -436,6 +421,26 @@ int commit_creds(struct cred *new)
 	/* release the old obj and subj refs both */
 	put_cred_many(old, 2);
 	return 0;
+}
+
+/**
+ * commit_creds - Install new credentials upon the current task
+ * @new: The credentials to be assigned
+ *
+ * Replace the objective and subjective credentials of the current task.
+ * The subjective credentials must not be overridden. Consumes @new and
+ * always returns zero.
+ */
+#ifdef CONFIG_BINFMT_MACHO
+int commit_thread_creds(struct cred *new)
+{
+	return __commit_creds(new, false);
+}
+#endif
+
+int commit_creds(struct cred *new)
+{
+	return __commit_creds(new, true);
 }
 EXPORT_SYMBOL(commit_creds);
 

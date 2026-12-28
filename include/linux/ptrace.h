@@ -31,6 +31,8 @@ extern int ptrace_access_vm(struct task_struct *tsk, unsigned long addr,
 
 #define PT_SEIZED	0x00010000	/* SEIZE used, enable new behavior */
 #define PT_PTRACED	0x00000001
+#define PT_MACHO	0x00000002	/* Darwin process-wide wait anchor */
+#define PT_MACHO_BSD	0x00000004	/* Darwin trace-me BSD signal stops */
 
 #define PT_OPT_FLAG_SHIFT	3
 /* PT_TRACE_* event enable flags */
@@ -122,6 +124,21 @@ static inline struct task_struct *ptrace_parent(struct task_struct *task)
 	return NULL;
 }
 
+/*
+ * Exec security checks run before de_thread() moves the Mach tracing anchor.
+ * The caller holds cred_guard_mutex, which excludes a new tracer attachment.
+ */
+static inline struct task_struct *ptrace_exec_target(struct task_struct *task)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	struct task_struct *leader = READ_ONCE(task->group_leader);
+
+	if (READ_ONCE(leader->ptrace) & PT_MACHO)
+		return leader;
+#endif
+	return task;
+}
+
 /**
  * ptrace_event_enabled - test whether a ptrace event is enabled
  * @task: ptracee of interest
@@ -152,7 +169,7 @@ static inline void ptrace_event(int event, unsigned long message)
 		ptrace_notify((event << 8) | SIGTRAP, message);
 	} else if (event == PTRACE_EVENT_EXEC) {
 		/* legacy EXEC report via SIGTRAP */
-		if ((current->ptrace & (PT_PTRACED|PT_SEIZED)) == PT_PTRACED)
+		if ((current->ptrace & (PT_PTRACED | PT_SEIZED | PT_MACHO)) == PT_PTRACED)
 			send_sig(SIGTRAP, current, 0);
 	}
 }

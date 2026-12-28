@@ -17,6 +17,7 @@
 #include <linux/pagemap.h>
 #include <linux/quotaops.h>
 #include <linux/backing-dev.h>
+#include <uapi/linux/magic.h>
 #include "internal.h"
 
 #define VALID_FLAGS (SYNC_FILE_RANGE_WAIT_BEFORE|SYNC_FILE_RANGE_WRITE| \
@@ -200,6 +201,21 @@ int vfs_fsync(struct file *file, int datasync)
 	return vfs_fsync_range(file, 0, LLONG_MAX, datasync);
 }
 EXPORT_SYMBOL(vfs_fsync);
+
+int vfs_fsync_darwin(struct file *file, int datasync, bool full_flush)
+{
+	struct inode *inode = file->f_mapping->host;
+	int flags = datasync ? VFS_FSYNC_DATASYNC : 0;
+
+	if (!file->f_op->fsync)
+		return -EINVAL;
+	if (!datasync)
+		sync_lazytime(inode);
+	if (inode->i_sb->s_magic == EXT4_SUPER_MAGIC)
+		flags |= full_flush ? VFS_FSYNC_FULLFLUSH : VFS_FSYNC_ORDERED;
+	return file->f_op->fsync(file, 0, LLONG_MAX, flags);
+}
+EXPORT_SYMBOL(vfs_fsync_darwin);
 
 static int do_fsync(unsigned int fd, int datasync)
 {

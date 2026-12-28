@@ -39,6 +39,16 @@ void drm_client_setup(struct drm_device *dev, const struct drm_format_info *form
 		return;
 	}
 
+#ifdef CONFIG_DRM_CLIENT_MACHO
+	if (!strcmp(drm_client_default, "macho")) {
+		int ret = drm_macho_client_setup(dev, format);
+
+		if (ret)
+			drm_warn(dev, "Failed to set up Darwin DRM client; error %d\n", ret);
+		return;
+	}
+#endif
+
 #ifdef CONFIG_DRM_FBDEV_EMULATION
 	if (!strcmp(drm_client_default, "fbdev")) {
 		int ret;

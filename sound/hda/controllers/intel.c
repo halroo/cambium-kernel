@@ -629,7 +629,7 @@ static int azx_position_check(struct azx *chip, struct azx_dev *azx_dev)
 	} else if (ok == 0) {
 		/* bogus IRQ, process it later */
 		istream->irq_pending = true;
-		schedule_work(&istream->irq_pending_work);
+		queue_work(system_highpri_wq, &istream->irq_pending_work);
 	}
 	return 0;
 }
@@ -760,7 +760,7 @@ static void azx_irq_pending_work(struct work_struct *work)
 			return;
 		}
 
-		msleep(1);
+		usleep_range(200, 500);
 	}
 }
 

@@ -240,6 +240,8 @@ loop:
 	transaction = journal->j_running_transaction;
 	if (transaction && time_after_eq(jiffies, transaction->t_expires)) {
 		journal->j_commit_request = transaction->t_tid;
+		if (tid_gt(transaction->t_tid, journal->j_full_flush_tid))
+			journal->j_full_flush_tid = transaction->t_tid;
 		jbd2_debug(1, "woke because of timeout\n");
 	}
 	goto loop;
@@ -437,12 +439,35 @@ escape_done:
  * journal, so that we can begin checkpointing when appropriate.
  */
 
+static inline void __jbd2_request_full_flush(journal_t *journal, tid_t tid)
+{
+	if (tid_gt(tid, journal->j_full_flush_tid))
+		journal->j_full_flush_tid = tid;
+}
+
+void jbd2_journal_mark_flushed(journal_t *journal, tid_t tid)
+{
+	if (tid_geq(READ_ONCE(journal->j_flushed_sequence), tid))
+		return;
+	write_lock(&journal->j_state_lock);
+	if (tid_gt(tid, journal->j_commit_sequence))
+		tid = journal->j_commit_sequence;
+	if (tid_gt(tid, journal->j_flushed_sequence))
+		WRITE_ONCE(journal->j_flushed_sequence, tid);
+	write_unlock(&journal->j_state_lock);
+}
+EXPORT_SYMBOL(jbd2_journal_mark_flushed);
+
 /*
  * Called with j_state_lock locked for writing.
  * Returns true if a transaction commit was started.
  */
-static int __jbd2_log_start_commit(journal_t *journal, tid_t target)
+static int __jbd2_log_start_commit(journal_t *journal, tid_t target,
+				   bool full_flush)
 {
+	if (full_flush)
+		__jbd2_request_full_flush(journal, target);
+
 	/* Return if the txn has already requested to be committed */
 	if (journal->j_commit_request == target)
 		return 0;
@@ -483,7 +508,7 @@ int jbd2_log_start_commit(journal_t *journal, tid_t tid)
 	int ret;
 
 	write_lock(&journal->j_state_lock);
-	ret = __jbd2_log_start_commit(journal, tid);
+	ret = __jbd2_log_start_commit(journal, tid, true);
 	write_unlock(&journal->j_state_lock);
 	return ret;
 }
@@ -495,13 +520,13 @@ int jbd2_log_start_commit(journal_t *journal, tid_t tid)
  *           0 if nothing to commit,
  *           1 if transaction was successfully committed.
  */
-static int __jbd2_journal_force_commit(journal_t *journal)
+static int __jbd2_journal_force_commit(journal_t *journal, bool full_flush)
 {
 	transaction_t *transaction = NULL;
 	tid_t tid;
 	int need_to_start = 0, ret = 0;
 
-	read_lock(&journal->j_state_lock);
+	write_lock(&journal->j_state_lock);
 	if (journal->j_running_transaction && !current->journal_info) {
 		transaction = journal->j_running_transaction;
 		if (!tid_geq(journal->j_commit_request, transaction->t_tid))
@@ -511,16 +536,26 @@ static int __jbd2_journal_force_commit(journal_t *journal)
 
 	if (!transaction) {
 		/* Nothing to commit */
-		read_unlock(&journal->j_state_lock);
+		write_unlock(&journal->j_state_lock);
 		return 0;
 	}
 	tid = transaction->t_tid;
-	read_unlock(&journal->j_state_lock);
+	if (full_flush)
+		__jbd2_request_full_flush(journal, tid);
 	if (need_to_start)
-		jbd2_log_start_commit(journal, tid);
+		__jbd2_log_start_commit(journal, tid, full_flush);
+	write_unlock(&journal->j_state_lock);
 	ret = jbd2_log_wait_commit(journal, tid);
-	if (!ret)
+	if (!ret) {
+		if (full_flush && (journal->j_flags & JBD2_BARRIER) &&
+		    tid_gt(tid, READ_ONCE(journal->j_flushed_sequence))) {
+			if (journal->j_fs_dev != journal->j_dev)
+				blkdev_issue_flush(journal->j_fs_dev);
+			blkdev_issue_flush(journal->j_dev);
+			jbd2_journal_mark_flushed(journal, tid);
+		}
 		ret = 1;
+	}
 
 	return ret;
 }
@@ -539,7 +574,7 @@ int jbd2_journal_force_commit_nested(journal_t *journal)
 {
 	int ret;
 
-	ret = __jbd2_journal_force_commit(journal);
+	ret = __jbd2_journal_force_commit(journal, true);
 	return ret > 0;
 }
 
@@ -555,11 +590,23 @@ int jbd2_journal_force_commit(journal_t *journal)
 	int ret;
 
 	J_ASSERT(!current->journal_info);
-	ret = __jbd2_journal_force_commit(journal);
+	ret = __jbd2_journal_force_commit(journal, true);
 	if (ret > 0)
 		ret = 0;
 	return ret;
 }
+
+int jbd2_journal_force_commit_ordered(journal_t *journal)
+{
+	int ret;
+
+	J_ASSERT(!current->journal_info);
+	ret = __jbd2_journal_force_commit(journal, false);
+	if (ret > 0)
+		ret = 0;
+	return ret;
+}
+EXPORT_SYMBOL(jbd2_journal_force_commit_ordered);
 
 /*
  * Start a commit of the current running transaction (if any).  Returns true
@@ -574,7 +621,7 @@ int jbd2_journal_start_commit(journal_t *journal, tid_t *ptid)
 	if (journal->j_running_transaction) {
 		tid_t tid = journal->j_running_transaction->t_tid;
 
-		__jbd2_log_start_commit(journal, tid);
+		__jbd2_log_start_commit(journal, tid, true);
 		/* There's a running transaction and we've just made sure
 		 * it's commit has been scheduled. */
 		if (ptid)
@@ -585,6 +632,8 @@ int jbd2_journal_start_commit(journal_t *journal, tid_t *ptid)
 		 * If commit has been started, then we have to wait for
 		 * completion of that transaction.
 		 */
+		__jbd2_request_full_flush(journal,
+					  journal->j_committing_transaction->t_tid);
 		if (ptid)
 			*ptid = journal->j_committing_transaction->t_tid;
 		ret = 1;
@@ -606,7 +655,9 @@ int jbd2_trans_will_send_data_barrier(journal_t *journal, tid_t tid)
 
 	if (!(journal->j_flags & JBD2_BARRIER))
 		return 0;
-	read_lock(&journal->j_state_lock);
+	if (tid_geq(READ_ONCE(journal->j_commit_sequence), tid))
+		return 0;
+	write_lock(&journal->j_state_lock);
 	/* Transaction already committed? */
 	if (tid_geq(journal->j_commit_sequence, tid))
 		goto out;
@@ -622,6 +673,7 @@ int jbd2_trans_will_send_data_barrier(journal_t *journal, tid_t tid)
 			goto out;
 
 		running_trans->t_need_data_flush = 1;
+		__jbd2_request_full_flush(journal, tid);
 		ret = 1;
 		goto out;
 	}
@@ -637,9 +689,10 @@ int jbd2_trans_will_send_data_barrier(journal_t *journal, tid_t tid)
 		if (commit_trans->t_state >= T_COMMIT_JFLUSH)
 			goto out;
 	}
+	__jbd2_request_full_flush(journal, tid);
 	ret = 1;
 out:
-	read_unlock(&journal->j_state_lock);
+	write_unlock(&journal->j_state_lock);
 	return ret;
 }
 EXPORT_SYMBOL(jbd2_trans_will_send_data_barrier);
@@ -783,29 +836,54 @@ EXPORT_SYMBOL(jbd2_transaction_committed);
  * the transaction id is stale, it is by definition already completed,
  * so just return SUCCESS.
  */
-int jbd2_complete_transaction(journal_t *journal, tid_t tid)
+static int __jbd2_complete_transaction(journal_t *journal, tid_t tid,
+				       bool full_flush)
 {
-	int	need_to_wait = 1;
+	int need_to_wait = 1;
+	int err;
 
-	read_lock(&journal->j_state_lock);
+	if (tid_geq(READ_ONCE(journal->j_commit_sequence), tid))
+		return 0;
+
+	write_lock(&journal->j_state_lock);
 	if (journal->j_running_transaction &&
 	    journal->j_running_transaction->t_tid == tid) {
-		if (journal->j_commit_request != tid) {
-			/* transaction not yet started, so request it */
-			read_unlock(&journal->j_state_lock);
-			jbd2_log_start_commit(journal, tid);
-			goto wait_commit;
-		}
-	} else if (!(journal->j_committing_transaction &&
-		     journal->j_committing_transaction->t_tid == tid))
+		if (full_flush)
+			__jbd2_request_full_flush(journal, tid);
+		if (journal->j_commit_request != tid)
+			__jbd2_log_start_commit(journal, tid, full_flush);
+	} else if (journal->j_committing_transaction &&
+		   journal->j_committing_transaction->t_tid == tid) {
+		if (full_flush)
+			__jbd2_request_full_flush(journal, tid);
+	} else {
 		need_to_wait = 0;
-	read_unlock(&journal->j_state_lock);
+	}
+	write_unlock(&journal->j_state_lock);
 	if (!need_to_wait)
 		return 0;
-wait_commit:
-	return jbd2_log_wait_commit(journal, tid);
+	err = jbd2_log_wait_commit(journal, tid);
+	if (!err && full_flush && (journal->j_flags & JBD2_BARRIER) &&
+	    tid_gt(tid, READ_ONCE(journal->j_flushed_sequence))) {
+		if (journal->j_fs_dev != journal->j_dev)
+			blkdev_issue_flush(journal->j_fs_dev);
+		blkdev_issue_flush(journal->j_dev);
+		jbd2_journal_mark_flushed(journal, tid);
+	}
+	return err;
+}
+
+int jbd2_complete_transaction(journal_t *journal, tid_t tid)
+{
+	return __jbd2_complete_transaction(journal, tid, true);
 }
 EXPORT_SYMBOL(jbd2_complete_transaction);
+
+int jbd2_complete_transaction_ordered(journal_t *journal, tid_t tid)
+{
+	return __jbd2_complete_transaction(journal, tid, false);
+}
+EXPORT_SYMBOL(jbd2_complete_transaction_ordered);
 
 /*
  * Log buffer allocation routines:
@@ -889,6 +967,11 @@ int jbd2_fc_wait_bufs(journal_t *journal, int num_blks)
 		put_bh(bh);
 		journal->j_fc_wbuf[i] = NULL;
 	}
+
+	if (num_blks > 0 && (journal->j_flags & JBD2_BARRIER) &&
+	    journal->j_fs_dev == journal->j_dev)
+		jbd2_journal_mark_flushed(journal,
+					  READ_ONCE(journal->j_commit_sequence));
 
 	return 0;
 }
@@ -1739,6 +1822,8 @@ static int journal_reset(journal_t *journal)
 	journal->j_tail_sequence = journal->j_transaction_sequence;
 	journal->j_commit_sequence = journal->j_transaction_sequence - 1;
 	journal->j_commit_request = journal->j_commit_sequence;
+	journal->j_flushed_sequence = journal->j_commit_sequence;
+	journal->j_full_flush_tid = journal->j_commit_sequence;
 
 	/*
 	 * Now that journal recovery is done, turn fast commits off here. This
@@ -2111,8 +2196,13 @@ int jbd2_journal_destroy(journal_t *journal)
 	journal_kill_thread(journal);
 
 	/* Force a final log commit */
-	if (journal->j_running_transaction)
+	if (journal->j_running_transaction) {
+		write_lock(&journal->j_state_lock);
+		__jbd2_request_full_flush(journal,
+					  journal->j_running_transaction->t_tid);
+		write_unlock(&journal->j_state_lock);
 		jbd2_journal_commit_transaction(journal);
+	}
 
 	/* Force any old transactions to disk */
 
@@ -2417,9 +2507,11 @@ int jbd2_journal_flush(journal_t *journal, unsigned int flags)
 	/* Force everything buffered to the log... */
 	if (journal->j_running_transaction) {
 		transaction = journal->j_running_transaction;
-		__jbd2_log_start_commit(journal, transaction->t_tid);
-	} else if (journal->j_committing_transaction)
+		__jbd2_log_start_commit(journal, transaction->t_tid, true);
+	} else if (journal->j_committing_transaction) {
 		transaction = journal->j_committing_transaction;
+		__jbd2_request_full_flush(journal, transaction->t_tid);
+	}
 
 	/* Wait for the log commit to complete... */
 	if (transaction) {
@@ -2593,7 +2685,7 @@ void jbd2_journal_abort(journal_t *journal, int errno)
 	journal->j_errno = errno;
 	transaction = journal->j_running_transaction;
 	if (transaction)
-		__jbd2_log_start_commit(journal, transaction->t_tid);
+		__jbd2_log_start_commit(journal, transaction->t_tid, true);
 	write_unlock(&journal->j_state_lock);
 
 	/*

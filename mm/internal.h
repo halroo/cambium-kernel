@@ -7,6 +7,7 @@
 #ifndef __MM_INTERNAL_H
 #define __MM_INTERNAL_H
 
+#include <linux/darwin.h>
 #include <linux/fs.h>
 #include <linux/khugepaged.h>
 #include <linux/mm.h>
@@ -257,6 +258,10 @@ static inline int mmap_file(struct file *file, struct vm_area_struct *vma)
  */
 static inline void vma_close(struct vm_area_struct *vma)
 {
+#ifdef CONFIG_BINFMT_MACHO
+	if (unlikely(vma_test(vma, VMA_MACHO_UNIXLIB_BIT)))
+		darwin_unixlib_vma_closed(vma->vm_mm);
+#endif
 	if (vma->vm_ops && vma->vm_ops->close) {
 		vma->vm_ops->close(vma);
 
@@ -561,6 +566,20 @@ static inline void wake_throttle_isolated(pg_data_t *pgdat)
 	wqh = &pgdat->reclaim_wait[VMSCAN_THROTTLE_ISOLATED];
 	if (waitqueue_active(wqh))
 		wake_up(wqh);
+}
+
+#ifdef CONFIG_BINFMT_MACHO
+bool __darwin_mm_forbids_zeropage(const struct mm_struct *mm);
+#endif
+
+static inline bool anon_fault_can_use_zeropage(struct mm_struct *mm)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	if (unlikely(mm && READ_ONCE(mm->darwin)) &&
+	    __darwin_mm_forbids_zeropage(mm))
+		return false;
+#endif
+	return !mm_forbids_zeropage(mm);
 }
 
 vm_fault_t __vmf_anon_prepare(struct vm_fault *vmf);
@@ -1098,7 +1117,7 @@ static inline unsigned long vma_filebacked_address(const struct vm_area_struct *
 static inline unsigned long vma_anon_address(const struct vm_area_struct *vma,
 		pgoff_t pgoff_anon, unsigned long nr_pages)
 {
-	VM_WARN_ON_ONCE(!vma_is_cow_mapping(vma));
+	VM_WARN_ON_ONCE(!vma_may_have_anon_pages(vma));
 
 	return __vma_address(vma, pgoff_anon, vma_start_anon_pgoff(vma), nr_pages);
 }
@@ -1229,6 +1248,35 @@ static inline int unmap_poisoned_folio(struct folio *folio, unsigned long pfn, b
 extern unsigned long  __must_check vm_mmap_pgoff(struct file *, unsigned long,
         unsigned long, unsigned long,
         unsigned long, unsigned long);
+unsigned long vm_mmap_with_flags(struct file *file, unsigned long addr, unsigned long len,
+				 unsigned long prot, unsigned long flag, unsigned long pgoff,
+				 vma_flags_t vma_flags);
+
+struct mm_walk;
+int mincore_hugetlb(pte_t *pte, unsigned long hmask, unsigned long addr,
+		    unsigned long end, struct mm_walk *walk);
+unsigned char mincore_swap(swp_entry_t entry, bool shmem);
+
+long madvise_cold_vma(struct vm_area_struct *vma, unsigned long start,
+		      unsigned long end);
+int madvise_free_vma(struct mm_struct *mm, struct vm_area_struct *vma,
+		     struct mmu_gather *tlb, unsigned long start,
+		     unsigned long end, bool vma_read_locked);
+
+vm_fault_t __handle_mm_fault(struct vm_area_struct *vma,
+			     unsigned long address, unsigned int flags);
+
+unsigned long __do_mmap(struct file *file, unsigned long addr,
+			unsigned long len, unsigned long prot, u32 max_prot,
+			unsigned long flags, vma_flags_t vma_flags,
+			unsigned long pgoff, unsigned long *populate,
+			struct list_head *uf);
+unsigned long mmap_pgoff_with_flags(unsigned long addr, unsigned long len,
+				    unsigned long prot, unsigned long flags,
+				    unsigned long fd, unsigned long pgoff,
+				    vma_flags_t vma_flags);
+int do_mprotect_pkey(unsigned long start, size_t len, unsigned long prot,
+		     int pkey, bool copy, bool set_maximum);
 
 unsigned long reclaim_pages(struct list_head *folio_list);
 unsigned int reclaim_clean_pages_from_list(struct zone *zone,
@@ -1683,5 +1731,10 @@ static inline bool can_spin_trylock(void)
 
 	return true;
 }
+
+#ifdef CONFIG_BINFMT_MACHO
+void macho_premap_file_vma(struct vm_area_struct *vma,
+			   unsigned long start, unsigned long end);
+#endif
 
 #endif	/* __MM_INTERNAL_H */

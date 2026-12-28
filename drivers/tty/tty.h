@@ -81,6 +81,10 @@ bool tty_buffer_restart_work(struct tty_port *port);
 bool tty_buffer_cancel_work(struct tty_port *port);
 void tty_buffer_flush_work(struct tty_port *port);
 speed_t tty_termios_input_baud_rate(const struct ktermios *termios);
+int tty_set_termios_preserve(struct tty_struct *tty,
+			     struct ktermios *new_termios,
+			     tcflag_t preserve_lflag);
+unsigned int tty_ldisc_input_count(struct tty_struct *tty);
 void tty_ldisc_hangup(struct tty_struct *tty, bool reset);
 int tty_ldisc_reinit(struct tty_struct *tty, int disc);
 long tty_ioctl(struct file *file, unsigned int cmd, unsigned long arg);

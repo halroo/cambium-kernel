@@ -26,6 +26,7 @@
  */
 
 #include <linux/fs.h>
+#include <linux/darwin.h>
 #include <linux/pagemap.h>
 #include <linux/time.h>
 #include <linux/fcntl.h>
@@ -1800,6 +1801,10 @@ static struct dentry *ext4_lookup(struct inode *dir, struct dentry *dentry, unsi
 			iput(inode);
 			return ERR_PTR(-EPERM);
 		}
+	} else if (ext4_macho_has_synth_symlinks(dir)) {
+		inode = ext4_macho_lookup_synth_symlink(dir, dentry);
+		if (IS_ERR(inode))
+			return ERR_CAST(inode);
 	}
 
 	if (IS_ENABLED(CONFIG_UNICODE) && !inode && IS_CASEFOLDED(dir)) {
@@ -2776,6 +2781,17 @@ static void ext4_dec_count(struct inode *inode)
 		drop_nlink(inode);
 }
 
+/*
+ * ext4_lookup() deliberately leaves a casefolded miss unhashed. Once the
+ * name exists, publish the positive dentry before dropping the parent's
+ * exclusive lock. Otherwise an open creator looks unlinked and a later
+ * lookup can give rename or unlink a different dentry for the same name.
+ */
+static inline void ext4_rehash_created(struct inode *dir, struct dentry *dentry)
+{
+	if (IS_ENABLED(CONFIG_UNICODE) && IS_CASEFOLDED(dir) && d_unhashed(dentry))
+		d_rehash(dentry);
+}
 
 /*
  * Add non-directory inode to a directory. On success, the inode reference is
@@ -2794,6 +2810,7 @@ static int ext4_add_nondir(handle_t *handle,
 		if (IS_DIRSYNC(dir))
 			ext4_handle_sync(handle);
 		d_instantiate_new(dentry, inode);
+		ext4_rehash_created(dir, dentry);
 		*inodep = NULL;
 		return err;
 	}
@@ -3046,6 +3063,7 @@ out_clear_inode:
 	if (err)
 		goto out_clear_inode;
 	d_instantiate_new(dentry, inode);
+	ext4_rehash_created(dir, dentry);
 	ext4_fc_track_create(handle, dentry);
 	if (IS_DIRSYNC(dir))
 		ext4_handle_sync(handle);
@@ -3517,6 +3535,7 @@ static int ext4_link(struct dentry *old_dentry,
 	if (!err) {
 		ihold(inode);
 		d_instantiate(dentry, inode);
+		ext4_rehash_created(dir, dentry);
 	}
 	return err;
 }
@@ -4197,6 +4216,8 @@ static int ext4_rename2(struct mnt_idmap *idmap,
 			struct inode *new_dir, struct dentry *new_dentry,
 			unsigned int flags)
 {
+	bool darwin_flags = old_dir->i_sb->s_iflags & SB_I_MACHO_BSD_FLAGS;
+	struct inode *target = d_inode(new_dentry);
 	int err;
 
 	err = ext4_emergency_state(old_dir->i_sb);
@@ -4211,12 +4232,21 @@ static int ext4_rename2(struct mnt_idmap *idmap,
 	if (err)
 		return err;
 
-	if (flags & RENAME_EXCHANGE) {
-		return ext4_cross_rename(old_dir, old_dentry,
-					 new_dir, new_dentry);
-	}
-
-	return ext4_rename(idmap, old_dir, old_dentry, new_dir, new_dentry, flags);
+	/* Cover directory renames for which the VFS does not lock both inodes. */
+	if (darwin_flags)
+		darwin_sb_nounlink_lock(old_dir->i_sb);
+	if (darwin_flags &&
+	    (IS_MACHO_NOUNLINK(d_inode(old_dentry)) ||
+	     (target && IS_MACHO_NOUNLINK(target))) &&
+	    !darwin_sip_installer_exempt())
+		err = -EPERM;
+	else if (flags & RENAME_EXCHANGE)
+		err = ext4_cross_rename(old_dir, old_dentry, new_dir, new_dentry);
+	else
+		err = ext4_rename(idmap, old_dir, old_dentry, new_dir, new_dentry, flags);
+	if (darwin_flags)
+		darwin_sb_nounlink_unlock(old_dir->i_sb);
+	return err;
 }
 
 /*

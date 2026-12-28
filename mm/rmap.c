@@ -53,6 +53,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/darwin.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/pagemap.h>
@@ -719,6 +720,7 @@ void try_to_unmap_flush(void)
 	if (!tlb_ubc->flush_required)
 		return;
 
+	macho_submap_flush_tlb_pending();
 	arch_tlbbatch_flush(&tlb_ubc->arch);
 	tlb_ubc->flush_required = false;
 	tlb_ubc->writable = false;
@@ -753,7 +755,10 @@ static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
 	if (!pte_accessible(mm, pteval))
 		return;
 
-	arch_tlbbatch_add_pending(&tlb_ubc->arch, mm, start, end);
+	if (unlikely(darwin_mm_is_shared_submap(mm)))
+		macho_submap_note_tlb_unmap();
+	else
+		arch_tlbbatch_add_pending(&tlb_ubc->arch, mm, start, end);
 	tlb_ubc->flush_required = true;
 
 	/*
@@ -793,6 +798,8 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
 	if (!(flags & TTU_BATCH_FLUSH))
 		return false;
 
+	if (unlikely(darwin_mm_is_shared_submap(mm)))
+		return true;
 	return arch_tlbbatch_should_defer(mm);
 }
 
@@ -817,6 +824,9 @@ void flush_tlb_batched_pending(struct mm_struct *mm)
 	int pending = batch & TLB_FLUSH_BATCH_PENDING_MASK;
 	int flushed = batch >> TLB_FLUSH_BATCH_FLUSHED_SHIFT;
 
+	if (unlikely(darwin_mm_is_shared_submap(mm) ||
+		     darwin_mm_has_shared_snapshot(mm)))
+		macho_submap_flush_tlb_pending();
 	if (pending != flushed) {
 		flush_tlb_mm(mm);
 		/*
@@ -986,6 +996,14 @@ static bool folio_referenced_one(struct folio *folio,
 		 * are. —they could be on active/inactive lists or on MGLRU. So the
 		 * simplest approach is to disable this look-around optimization.
 		 */
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+		if (unlikely(darwin_mm_is_shared_submap(vma->vm_mm)) && pvmw.pte &&
+		    !macho_shared_pmd_has_borrowers(*pvmw.pmd)) {
+			if (pte_present(pteval))
+				clear_flush_young_ptes(vma, address,
+						       pvmw.pte, nr);
+		} else
+#endif
 		if (lru_gen_enabled() && !lru_gen_switching() && pvmw.pte &&
 		    pte_present(pteval)) {
 			if (lru_gen_look_around(&pvmw, nr))
@@ -2341,7 +2359,10 @@ static bool try_to_unmap_one(struct folio *folio, struct vm_area_struct *vma,
 			 * transition on a cached TLB entry is written through
 			 * and traps if the PTE is unmapped.
 			 */
-			if (should_defer_flush(mm, flags))
+			if (unlikely(darwin_mm_is_shared_submap(mm)) &&
+			    !macho_shared_pmd_has_borrowers(*pvmw.pmd))
+				;
+			else if (should_defer_flush(mm, flags))
 				set_tlb_ubc_flush_pending(mm, pteval, address, end_addr);
 			else
 				flush_tlb_range(vma, address, end_addr);
@@ -2636,7 +2657,10 @@ static bool try_to_migrate_one(struct folio *folio, struct vm_area_struct *vma,
 		} else if (likely(pte_present(pteval))) {
 			flush_cache_page(vma, address, pfn);
 			/* Nuke the page table entry. */
-			if (should_defer_flush(mm, flags)) {
+			if (unlikely(darwin_mm_is_shared_submap(mm)) &&
+			    !macho_shared_pmd_has_borrowers(*pvmw.pmd)) {
+				pteval = ptep_get_and_clear(mm, address, pvmw.pte);
+			} else if (should_defer_flush(mm, flags)) {
 				/*
 				 * We clear the PTE but do not flush so potentially
 				 * a remote CPU could still be writing to the folio.

@@ -59,7 +59,7 @@ int virtio_gpu_resource_id_get(struct virtio_gpu_device *vgdev, uint32_t *resid)
 
 static void virtio_gpu_resource_id_put(struct virtio_gpu_device *vgdev, uint32_t id)
 {
-	if (!virtio_gpu_virglrenderer_workaround)
+	if (id && !virtio_gpu_virglrenderer_workaround)
 		ida_free(&vgdev->resource_ida, id - 1);
 }
 
@@ -76,6 +76,8 @@ void virtio_gpu_cleanup_object(struct virtio_gpu_object *bo)
 {
 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
 
+	if (drm_gem_is_imported(&bo->base.base))
+		virtgpu_dma_buf_release(bo);
 	virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
 	if (virtio_gpu_is_shmem(bo)) {
 		drm_gem_shmem_free(&bo->base);
@@ -97,6 +99,45 @@ void virtio_gpu_cleanup_object(struct virtio_gpu_object *bo)
 	}
 }
 
+/* The object's final GEM put has run. Its backing stays live until reset. */
+void virtio_gpu_defer_unref(struct virtio_gpu_object *bo)
+{
+	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
+
+	spin_lock(&vgdev->obj_free_lock);
+	if (!vgdev->device_reset) {
+		list_add_tail(&bo->restore_node, &vgdev->failed_unref);
+		bo = NULL;
+	}
+	spin_unlock(&vgdev->obj_free_lock);
+	if (bo)
+		virtio_gpu_cleanup_object(bo);
+}
+
+/* Only called after the transport has synchronously reset the device. */
+void virtio_gpu_reset_cleanup(struct virtio_gpu_device *vgdev, bool final)
+{
+	struct virtio_gpu_object *bo, *tmp;
+	LIST_HEAD(retired);
+
+	virtio_gpu_fence_cancel_all(vgdev);
+	spin_lock(&vgdev->obj_free_lock);
+	vgdev->device_reset = final;
+	list_splice_init(&vgdev->failed_unref, &retired);
+	spin_unlock(&vgdev->obj_free_lock);
+	list_for_each_entry_safe(bo, tmp, &retired, restore_node) {
+		list_del_init(&bo->restore_node);
+		virtio_gpu_cleanup_object(bo);
+	}
+
+	mutex_lock(&vgdev->obj_restore_lock);
+	list_for_each_entry(bo, &vgdev->obj_restore_list, restore_node) {
+		if (drm_gem_is_imported(&bo->base.base))
+			virtgpu_dma_buf_reset_mapping(bo);
+	}
+	mutex_unlock(&vgdev->obj_restore_lock);
+}
+
 static void virtio_gpu_free_object(struct drm_gem_object *obj)
 {
 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
@@ -104,7 +145,7 @@ static void virtio_gpu_free_object(struct drm_gem_object *obj)
 
 	if (bo->created) {
 		virtio_gpu_remove_from_restore_list(bo);
-		virtio_gpu_cmd_unref_resource(vgdev, bo, false);
+		virtio_gpu_cmd_unref_resource(vgdev, bo);
 		virtio_gpu_notify(vgdev);
 		/* completion handler calls virtio_gpu_cleanup_object() */
 		return;
@@ -116,21 +157,28 @@ int virtio_gpu_detach_object_fenced(struct virtio_gpu_object *bo)
 {
 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
 	struct virtio_gpu_fence *fence;
+	int ret;
 
 	if (!bo->attached)
 		return 0;
 
-	fence = virtio_gpu_fence_alloc(vgdev, vgdev->fence_drv.context, 0);
+	/* Retirement requires the response for this command, including its status. */
+	fence = virtio_gpu_fence_alloc(vgdev, dma_fence_context_alloc(1), 0);
 	if (!fence)
 		return -ENOMEM;
 
-	virtio_gpu_object_detach(vgdev, bo, fence);
-	virtio_gpu_notify(vgdev);
-
-	dma_fence_wait(&fence->f, false);
+	fence->emit_fence_info = false;
+	ret = virtio_gpu_object_detach(vgdev, bo, fence);
+	if (!ret) {
+		virtio_gpu_notify(vgdev);
+		ret = dma_fence_wait_timeout(&fence->f, false, 5 * HZ);
+		ret = ret > 0 ? fence->f.error : -ETIMEDOUT;
+		if (!ret)
+			bo->attached = false;
+	}
 	dma_fence_put(&fence->f);
 
-	return 0;
+	return ret;
 }
 
 static const struct drm_gem_object_funcs virtio_gpu_shmem_funcs = {
@@ -258,23 +306,24 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 		if (params->blob_mem == VIRTGPU_BLOB_MEM_GUEST)
 			bo->guest_blob = true;
 
-		virtio_gpu_cmd_resource_create_blob(vgdev, bo, params,
-						    ents, nents);
-	} else if (params->virgl) {
-		virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
-						  objs, fence);
-		virtio_gpu_object_attach(vgdev, bo, ents, nents);
+		ret = virtio_gpu_cmd_resource_create_blob(vgdev, bo, params, ents, nents);
 	} else {
-		virtio_gpu_cmd_create_resource(vgdev, bo, params,
-					       objs, fence);
-		virtio_gpu_object_attach(vgdev, bo, ents, nents);
+		if (params->virgl)
+			ret = virtio_gpu_cmd_resource_create_3d(vgdev, bo, params, objs, fence);
+		else
+			ret = virtio_gpu_cmd_create_resource(vgdev, bo, params, objs, fence);
+		if (ret)
+			kvfree(ents);
+		else
+			ret = virtio_gpu_object_attach(vgdev, bo, ents, nents);
+	}
+	if (ret) {
+		drm_gem_object_put(&bo->base.base);
+		return ret;
 	}
 
-	if (!params->virgl) {
-		/* store non-virgl object with its param to the restore list */
-		bo->params = *params;
-		virtio_gpu_add_object_to_restore_list(vgdev, bo);
-	}
+	bo->params = *params;
+	virtio_gpu_add_object_to_restore_list(vgdev, bo);
 
 	*bo_ptr = bo;
 	return 0;
@@ -303,6 +352,7 @@ int virtio_gpu_object_restore_all(struct virtio_gpu_device *vgdev)
 	struct virtio_gpu_object *bo, *tmp;
 	struct virtio_gpu_mem_entry *ents;
 	unsigned int nents;
+	int errors = atomic_read(&vgdev->ctrlq_errors);
 	int ret = 0;
 
 	mutex_lock(&vgdev->obj_restore_lock);
@@ -324,38 +374,70 @@ int virtio_gpu_object_restore_all(struct virtio_gpu_device *vgdev)
 		}
 
 		if (bo->params.blob) {
-			virtio_gpu_cmd_resource_create_blob(vgdev, bo,
-							    &bo->params,
-							    ents, nents);
+			ret = virtio_gpu_cmd_resource_create_blob(vgdev, bo, &bo->params,
+								  ents, nents);
 		} else {
-			virtio_gpu_cmd_create_resource(vgdev, bo, &bo->params,
-						       NULL, NULL);
+			ret = virtio_gpu_cmd_create_resource(vgdev, bo, &bo->params,
+							     NULL, NULL);
 			if (bo->attached) {
-				bo->attached = false;
-				virtio_gpu_object_attach(vgdev, bo, ents,
-							 nents);
+				if (ret) {
+					kvfree(ents);
+				} else {
+					bo->attached = false;
+					ret = virtio_gpu_object_attach(vgdev, bo, ents, nents);
+				}
 			}
 		}
+		if (ret)
+			break;
 	}
 	mutex_unlock(&vgdev->obj_restore_lock);
 
+	virtio_gpu_notify(vgdev);
+	if (!ret)
+		ret = virtio_gpu_wait_queue(&vgdev->ctrlq,
+					    virtqueue_get_vring_size(vgdev->ctrlq.vq));
+	flush_work(&vgdev->ctrlq.dequeue_work);
+	if (!ret && atomic_read(&vgdev->ctrlq_errors) != errors)
+		ret = -EIO;
 	if (ret)
 		DRM_ERROR("failed to restore virtio-gpu objects: %d\n", ret);
 
 	return ret;
 }
 
-void virtio_gpu_object_unref_all(struct virtio_gpu_device *vgdev)
+/*
+ * The protocol cannot serialize renderer contexts, host-owned contents or
+ * externally visible resource UUIDs. The transport only calls freeze for a
+ * destructive reset. With PCI No_Soft_Reset these checks do not apply to S3.
+ */
+int virtio_gpu_objects_prepare_reset(struct virtio_gpu_device *vgdev)
 {
-	struct virtio_gpu_object *bo, *tmp;
+	struct virtio_gpu_object *bo;
+	int ret = 0;
+
+	if (atomic_read(&vgdev->live_contexts)) {
+		drm_warn(vgdev->ddev, "device reset would discard live renderer contexts\n");
+		return -EBUSY;
+	}
 
 	mutex_lock(&vgdev->obj_restore_lock);
-	list_for_each_entry_safe(bo, tmp, &vgdev->obj_restore_list,
-				 restore_node)
-		if (bo->created) {
-			virtio_gpu_cmd_unref_resource(vgdev, bo, true);
-			virtio_gpu_notify(vgdev);
+	list_for_each_entry(bo, &vgdev->obj_restore_list, restore_node) {
+		/*
+		 * A dumb framebuffer is uploaded from guest pages by KMS.
+		 * Other classic resources may contain data from an earlier partial
+		 * TRANSFER_TO_HOST_2D with a different backing offset.
+		 */
+		if ((!bo->params.blob && !bo->params.dumb) ||
+		    (bo->params.blob && bo->params.blob_mem != VIRTGPU_BLOB_MEM_GUEST) ||
+		    bo->uuid_state == STATE_OK) {
+			drm_warn(vgdev->ddev, "device reset would discard state of resource %u\n",
+				 bo->hw_res_handle);
+			ret = -EBUSY;
+			goto unlock;
 		}
-
+	}
+unlock:
 	mutex_unlock(&vgdev->obj_restore_lock);
+	return ret;
 }

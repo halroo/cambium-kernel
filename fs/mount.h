@@ -20,6 +20,9 @@ struct mnt_namespace {
 	};
 	struct user_namespace	*user_ns;
 	struct ucounts		*ucounts;
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_TMPFS)
+	struct vfsmount		*darwin_shm_mnt;
+#endif
 	wait_queue_head_t	poll;
 	u64			seq_origin; /* Sequence number of origin mount namespace */
 	u64 event;
@@ -169,11 +172,17 @@ static inline void get_mnt_ns(struct mnt_namespace *ns)
 }
 
 extern seqlock_t mount_lock;
+extern struct rw_semaphore namespace_sem;
 
 DEFINE_LOCK_GUARD_0(mount_writer, write_seqlock(&mount_lock),
 		    write_sequnlock(&mount_lock))
 DEFINE_LOCK_GUARD_0(mount_locked_reader, read_seqlock_excl(&mount_lock),
 		    read_sequnlock_excl(&mount_lock))
+DEFINE_LOCK_GUARD_0(namespace_shared, down_read(&namespace_sem),
+		    up_read(&namespace_sem))
+
+bool is_path_reachable(struct mount *mnt, struct dentry *dentry,
+		       const struct path *root);
 
 struct proc_mounts {
 	struct mnt_namespace *ns;

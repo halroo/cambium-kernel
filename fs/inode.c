@@ -15,6 +15,7 @@
 #include <linux/memblock.h>
 #include <linux/fsnotify.h>
 #include <linux/fsverity.h>
+#include <linux/darwin.h>
 #include <linux/mount.h>
 #include <linux/posix_acl.h>
 #include <linux/ratelimit.h>
@@ -235,6 +236,7 @@ int inode_init_always_gfp(struct super_block *sb, struct inode *inode, gfp_t gfp
 	inode->i_op = &empty_iops;
 	inode->i_fop = &no_open_fops;
 	inode->i_ino = 0;
+	darwin_inode_init(inode);
 	inode->__i_nlink = 1;
 	inode->i_opflags = 0;
 	if (sb->s_xattr)
@@ -359,6 +361,7 @@ struct inode *alloc_inode(struct super_block *sb)
 void __destroy_inode(struct inode *inode)
 {
 	inode_detach_wb(inode);
+	darwin_inode_free(inode);
 	security_inode_free(inode);
 	fsnotify_inode_delete(inode);
 	locks_free_lock_context(inode);
@@ -2481,6 +2484,8 @@ static int file_update_time_flags(struct file *file, unsigned int flags)
 		return 0;
 	if (unlikely(file->f_mode & FMODE_NOCMTIME))
 		return 0;
+	if (unlikely(darwin_vfs_skip_mtime_update()))
+		return 0;
 	if (!need_cmtime_update(inode))
 		return 0;
 
@@ -2763,7 +2768,8 @@ bool inode_owner_or_capable(struct mnt_idmap *idmap,
 	struct user_namespace *ns;
 
 	vfsuid = i_uid_into_vfsuid(idmap, inode);
-	if (vfsuid_eq_kuid(vfsuid, current_fsuid()))
+	if (vfsuid_eq_kuid(vfsuid, current_fsuid()) ||
+	    darwin_vfs_ignore_ownership(inode))
 		return true;
 
 	ns = current_user_ns();

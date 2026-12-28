@@ -676,6 +676,11 @@ rescan:
 		drop_partition(part);
 	}
 	clear_bit(GD_NEED_PART_SCAN, &disk->state);
+#ifdef CONFIG_BINFMT_MACHO
+	WRITE_ONCE(disk->macho_gpt, false);
+	WRITE_ONCE(disk->macho_apm, false);
+	WRITE_ONCE(disk->macho_part_gen, (u8)(disk->macho_part_gen + 1) ?: 1);
+#endif
 
 	/*
 	 * Historically we only set the capacity to zero for devices that

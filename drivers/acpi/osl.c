@@ -698,10 +698,102 @@ acpi_status acpi_os_read_port(acpi_io_address port, u32 *value, u32 width)
 
 EXPORT_SYMBOL(acpi_os_read_port);
 
+static bool acpi_baremetal_block_gas_write(const struct acpi_generic_address *reg,
+					   u8 space_id, u64 addr, u32 bytes,
+					   u64 value, u64 forbidden_mask)
+{
+	u64 reg_addr;
+	u32 reg_bytes;
+
+	if (!reg->address || reg->space_id != space_id)
+		return false;
+	reg_addr = reg->address;
+	reg_bytes = max_t(u32, reg->bit_width / 8, 1);
+	if (addr + bytes <= reg_addr || reg_addr + reg_bytes <= addr)
+		return false;
+	if (forbidden_mask && !(value & forbidden_mask))
+		return false;
+	return true;
+}
+
+static bool acpi_baremetal_block_io_write(acpi_io_address port, u32 value, u32 width)
+{
+	u32 bytes = max_t(u32, width / 8, 1);
+
+	if (!IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return false;
+	if ((port <= 0xcf9 && port + bytes > 0xcf9 && !(port == 0xcf8 && bytes == 4)) ||
+	    (port == 0x64 && (value & 0xff) == 0xfe)) {
+		pr_emerg("baremetal-hw-guard: blocked ACPI I/O reset port=0x%llx val=0x%x width=%u\n",
+			 (unsigned long long)port, value, width);
+		return true;
+	}
+	if ((acpi_gbl_FADT.flags & ACPI_FADT_RESET_REGISTER) &&
+	    acpi_baremetal_block_gas_write(&acpi_gbl_FADT.reset_register,
+					   ACPI_ADR_SPACE_SYSTEM_IO,
+					   port, bytes, value, 0)) {
+		pr_emerg("baremetal-hw-guard: blocked FADT RESET_REG I/O port=0x%llx val=0x%x\n",
+			 (unsigned long long)port, value);
+		return true;
+	}
+	if (acpi_baremetal_block_gas_write(&acpi_gbl_FADT.xpm1a_control_block,
+					   ACPI_ADR_SPACE_SYSTEM_IO,
+					   port, bytes, value, 0x2000) ||
+	    acpi_baremetal_block_gas_write(&acpi_gbl_FADT.xpm1b_control_block,
+					   ACPI_ADR_SPACE_SYSTEM_IO,
+					   port, bytes, value, 0x2000)) {
+		pr_emerg("baremetal-hw-guard: blocked PM1_CNT SLP_EN I/O port=0x%llx val=0x%x\n",
+			 (unsigned long long)port, value);
+		return true;
+	}
+	if (acpi_baremetal_block_gas_write(&acpi_gbl_FADT.sleep_control,
+					   ACPI_ADR_SPACE_SYSTEM_IO,
+					   port, bytes, value, 0x20)) {
+		pr_emerg("baremetal-hw-guard: blocked SLEEP_CONTROL SLP_EN I/O port=0x%llx val=0x%x\n",
+			 (unsigned long long)port, value);
+		return true;
+	}
+	return false;
+}
+
+static bool acpi_baremetal_block_mem_write(acpi_physical_address phys_addr,
+					   u64 value, u32 width)
+{
+	u32 bytes = max_t(u32, width / 8, 1);
+
+	if (!IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF))
+		return false;
+	if ((acpi_gbl_FADT.flags & ACPI_FADT_RESET_REGISTER) &&
+	    acpi_baremetal_block_gas_write(&acpi_gbl_FADT.reset_register,
+					   ACPI_ADR_SPACE_SYSTEM_MEMORY,
+					   phys_addr, bytes, value, 0)) {
+		pr_emerg("baremetal-hw-guard: blocked FADT RESET_REG MMIO addr=0x%llx val=0x%llx\n",
+			 (unsigned long long)phys_addr, (unsigned long long)value);
+		return true;
+	}
+	if (acpi_baremetal_block_gas_write(&acpi_gbl_FADT.xpm1a_control_block,
+					   ACPI_ADR_SPACE_SYSTEM_MEMORY,
+					   phys_addr, bytes, value, 0x2000) ||
+	    acpi_baremetal_block_gas_write(&acpi_gbl_FADT.xpm1b_control_block,
+					   ACPI_ADR_SPACE_SYSTEM_MEMORY,
+					   phys_addr, bytes, value, 0x2000) ||
+	    acpi_baremetal_block_gas_write(&acpi_gbl_FADT.sleep_control,
+					   ACPI_ADR_SPACE_SYSTEM_MEMORY,
+					   phys_addr, bytes, value, 0x20)) {
+		pr_emerg("baremetal-hw-guard: blocked ACPI SLP_EN MMIO addr=0x%llx val=0x%llx\n",
+			 (unsigned long long)phys_addr, (unsigned long long)value);
+		return true;
+	}
+	return false;
+}
+
 acpi_status acpi_os_write_port(acpi_io_address port, u32 value, u32 width)
 {
 	if (!IS_ENABLED(CONFIG_HAS_IOPORT))
 		return AE_NOT_IMPLEMENTED;
+
+	if (acpi_baremetal_block_io_write(port, value, width))
+		return AE_OK;
 
 	if (width <= 8) {
 		outb(value, port);
@@ -781,6 +873,9 @@ acpi_os_write_memory(acpi_physical_address phys_addr, u64 value, u32 width)
 	void __iomem *virt_addr;
 	unsigned int size = width / 8;
 	bool unmap = false;
+
+	if (acpi_baremetal_block_mem_write(phys_addr, value, width))
+		return AE_OK;
 
 	rcu_read_lock();
 	virt_addr = acpi_map_vaddr_lookup(phys_addr, size);

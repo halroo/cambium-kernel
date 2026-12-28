@@ -114,7 +114,8 @@ static void jbd2_commit_block_csum_set(journal_t *j, struct buffer_head *bh)
 static int journal_submit_commit_record(journal_t *journal,
 					transaction_t *commit_transaction,
 					struct buffer_head **cbh,
-					__u32 crc32_sum)
+					__u32 crc32_sum,
+					bool do_flush)
 {
 	struct commit_header *tmp;
 	struct buffer_head *bh;
@@ -148,7 +149,7 @@ static int journal_submit_commit_record(journal_t *journal,
 	clear_buffer_dirty(bh);
 	set_buffer_uptodate(bh);
 
-	if (journal->j_flags & JBD2_BARRIER &&
+	if (do_flush && (journal->j_flags & JBD2_BARRIER) &&
 	    !jbd2_has_feature_async_commit(journal))
 		write_flags |= REQ_PREFLUSH | REQ_FUA;
 
@@ -401,6 +402,7 @@ void jbd2_journal_commit_transaction(journal_t *journal)
 	tid_t first_tid;
 	int update_tail;
 	int csum_size = 0;
+	bool do_flush;
 	LIST_HEAD(io_bufs);
 	LIST_HEAD(log_bufs);
 
@@ -780,14 +782,23 @@ start_journal_io:
 		jbd2_journal_get_log_tail(journal, &first_tid, &first_block);
 
 	write_lock(&journal->j_state_lock);
+	do_flush = tid_geq(journal->j_full_flush_tid,
+			   commit_transaction->t_tid);
 	if (update_tail) {
 		long freed = first_block - journal->j_tail;
 
 		if (first_block < journal->j_tail)
 			freed += journal->j_last - journal->j_first;
 		/* Update tail only if we free significant amount of space */
-		if (freed < journal->j_max_transaction_buffers)
+		if (freed < journal->j_max_transaction_buffers) {
 			update_tail = 0;
+		} else if (!do_flush) {
+			if (journal->j_free >
+			    journal->j_max_transaction_buffers * 2)
+				update_tail = 0;
+			else
+				do_flush = true;
+		}
 	}
 	J_ASSERT(commit_transaction->t_state == T_COMMIT);
 	commit_transaction->t_state = T_COMMIT_DFLUSH;
@@ -798,15 +809,16 @@ start_journal_io:
 	 * then we must flush the file system device before we issue
 	 * the commit record and update the journal tail sequence.
 	 */
-	if ((commit_transaction->t_need_data_flush || update_tail) &&
+	if (do_flush &&
+	    (commit_transaction->t_need_data_flush || update_tail) &&
 	    (journal->j_fs_dev != journal->j_dev) &&
 	    (journal->j_flags & JBD2_BARRIER))
 		blkdev_issue_flush(journal->j_fs_dev);
 
 	/* Done it all: now write the commit record asynchronously. */
-	if (jbd2_has_feature_async_commit(journal)) {
+	if (do_flush && jbd2_has_feature_async_commit(journal)) {
 		err = journal_submit_commit_record(journal, commit_transaction,
-						 &cbh, crc32_sum);
+						 &cbh, crc32_sum, true);
 		if (err)
 			jbd2_journal_abort(journal, err);
 	}
@@ -893,21 +905,26 @@ start_journal_io:
 
 	jbd2_debug(3, "JBD2: commit phase 5\n");
 	write_lock(&journal->j_state_lock);
+	if (!do_flush &&
+	    tid_geq(journal->j_full_flush_tid, commit_transaction->t_tid) &&
+	    (journal->j_fs_dev == journal->j_dev ||
+	     (!commit_transaction->t_need_data_flush && !update_tail)))
+		do_flush = true;
 	J_ASSERT(commit_transaction->t_state == T_COMMIT_DFLUSH);
 	commit_transaction->t_state = T_COMMIT_JFLUSH;
 	write_unlock(&journal->j_state_lock);
 
-	if (!jbd2_has_feature_async_commit(journal)) {
+	if (!cbh) {
 		err = journal_submit_commit_record(journal, commit_transaction,
-						&cbh, crc32_sum);
+						&cbh, crc32_sum, do_flush);
 		if (err)
 			jbd2_journal_abort(journal, err);
 	}
 	if (cbh)
 		err = journal_wait_on_commit_record(journal, cbh);
 	stats.run.rs_blocks_logged++;
-	if (jbd2_has_feature_async_commit(journal) &&
-	    journal->j_flags & JBD2_BARRIER) {
+	if (do_flush && jbd2_has_feature_async_commit(journal) &&
+	    (journal->j_flags & JBD2_BARRIER)) {
 		blkdev_issue_flush(journal->j_dev);
 	}
 
@@ -1128,6 +1145,10 @@ restart_loop:
 	commit_transaction->t_state = T_COMMIT_CALLBACK;
 	J_ASSERT(commit_transaction == journal->j_committing_transaction);
 	WRITE_ONCE(journal->j_commit_sequence, commit_transaction->t_tid);
+	if ((do_flush || !(journal->j_flags & JBD2_BARRIER)) &&
+	    !is_journal_aborted(journal))
+		WRITE_ONCE(journal->j_flushed_sequence,
+			   commit_transaction->t_tid);
 	journal->j_committing_transaction = NULL;
 	commit_time = ktime_to_ns(ktime_sub(ktime_get(), start_time));
 

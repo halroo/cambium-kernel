@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0
+config APPLE_BCE
+	tristate "Apple T2 Buffer Copy Engine (BCE), VHCI and Audio driver"
+	depends on PCI && PCI_MSI && USB && SND
+	depends on X86 || COMPILE_TEST
+	select SND_PCM
+	select SND_JACK
+	help
+	  Support for the Apple T2 Security Chip Buffer Copy Engine (BCE,
+	  PCI 106b:1801), including the BCE Virtual USB Host Controller
+	  (VHCI) used by the built-in keyboard, Force Touch trackpad,
+	  Touch Bar, ambient light sensor and FaceTime HD camera, as well
+	  as the Apple T2 Bridge Audio ALSA driver (PCI 106b:1803).
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called apple-bce.

@@ -723,6 +723,9 @@ int efi_partition(struct parsed_partitions *state)
 	}
 
 	pr_debug("GUID Partition Table is valid!  Yea!\n");
+#ifdef CONFIG_BINFMT_MACHO
+	WRITE_ONCE(state->disk->macho_gpt, true);
+#endif
 
 	for (i = 0; i < le32_to_cpu(gpt->num_partition_entries) && i < state->limit-1; i++) {
 		struct partition_meta_info *info;
@@ -742,6 +745,18 @@ int efi_partition(struct parsed_partitions *state)
 
 		info = &state->parts[i + 1].info;
 		efi_guid_to_str(&ptes[i].unique_partition_guid, info->uuid);
+#ifdef CONFIG_BINFMT_MACHO
+		{
+			__le64 raw_attrs;
+
+			snprintf(info->type_uuid, sizeof(info->type_uuid), "%pUL",
+				 &ptes[i].partition_type_guid);
+			snprintf(info->part_uuid, sizeof(info->part_uuid), "%pUL",
+				 &ptes[i].unique_partition_guid);
+			memcpy(&raw_attrs, &ptes[i].attributes, sizeof(raw_attrs));
+			info->gpt_attrs = le64_to_cpu(raw_attrs);
+		}
+#endif
 
 		/* Naively convert UTF16-LE to 7 bits. */
 		label_max = min(ARRAY_SIZE(info->volname) - 1,

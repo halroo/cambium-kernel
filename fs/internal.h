@@ -5,10 +5,14 @@
  * Written by David Howells (dhowells@redhat.com)
  */
 
+#include <linux/file.h>
+
+struct cred;
 struct super_block;
 struct file_system_type;
 struct iomap;
 struct iomap_ops;
+struct iovec;
 struct linux_binprm;
 struct path;
 struct mount;
@@ -18,6 +22,8 @@ struct pipe_inode_info;
 struct iov_iter;
 struct mnt_idmap;
 struct ns_common;
+struct darwin_open_file_info;
+struct darwin_spawn_exec;
 
 /*
  * block/bdev.c
@@ -54,15 +60,22 @@ extern int finish_clean_context(struct fs_context *fc);
 extern int filename_lookup(int dfd, struct filename *name, unsigned flags,
 			   struct path *path, const struct path *root);
 int filename_rmdir(int dfd, struct filename *name);
+int do_filename_rmdir(int dfd, struct filename *name, unsigned int lookup_flags);
 int filename_unlinkat(int dfd, struct filename *name);
+int do_filename_unlinkat(int dfd, struct filename *name, unsigned int lookup_flags);
 int may_linkat(struct mnt_idmap *idmap, const struct path *link);
 int filename_renameat2(int olddfd, struct filename *oldname, int newdfd,
 		 struct filename *newname, unsigned int flags);
+int do_filename_renameat2(int olddfd, struct filename *from,
+			  int newdfd, struct filename *to, unsigned int flags,
+			  unsigned int lookup_flags, bool darwin_volume);
 int filename_mkdirat(int dfd, struct filename *name, umode_t mode);
 int filename_mknodat(int dfd, struct filename *name, umode_t mode, unsigned int dev);
 int filename_symlinkat(struct filename *from, int newdfd, struct filename *to);
 int filename_linkat(int olddfd, struct filename *old, int newdfd,
 			struct filename *new, int flags);
+int do_filename_linkat(int olddfd, struct filename *old, int newdfd,
+		       struct filename *new, int flags, unsigned int how);
 int vfs_tmpfile(struct mnt_idmap *idmap,
 		const struct path *parentpath,
 		struct file *file, umode_t mode);
@@ -91,6 +104,8 @@ extern bool may_mount(void);
 
 int path_mount(const char *dev_name, const struct path *path,
 		const char *type_page, unsigned long flags, void *data_page);
+int path_mount_kern_clone(struct vfsmount *kern_mnt, const char *dev_name,
+			  const struct path *path, unsigned long flags);
 int path_umount(const struct path *path, int flags);
 int path_pivot_root(struct path *new, struct path *old);
 
@@ -185,6 +200,10 @@ static inline void sb_end_ro_state_change(struct super_block *sb)
  * open.c
  */
 struct open_flags {
+#ifdef CONFIG_BINFMT_MACHO
+	unsigned int macho_flock;
+	bool macho_symlink;
+#endif
 	int open_flag;
 	umode_t mode;
 	int acc_mode;
@@ -193,11 +212,40 @@ struct open_flags {
 };
 extern struct file *do_file_open(int dfd, struct filename *pathname,
 		const struct open_flags *op);
+struct file *do_file_open_with_files(int dfd, struct filename *pathname,
+				     const struct open_flags *op,
+				     struct files_struct *macho_fd_files,
+				     struct darwin_open_file_info *info);
 extern struct file *do_file_open_root(const struct path *,
 		const char *, const struct open_flags *);
 extern struct open_how build_open_how(int flags, umode_t mode);
 extern int build_open_flags(const struct open_how *how, struct open_flags *op);
 struct file *file_close_fd_locked(struct files_struct *files, unsigned fd);
+struct file *file_take_fd(unsigned int fd, const u64 *guard);
+struct file *take_fd_locked(struct files_struct *files, unsigned int fd,
+			    const u64 *guard);
+int close_fd_user(unsigned int fd, const u64 *guard);
+bool access_need_override_creds(int flags);
+const struct cred *access_override_creds(void);
+
+struct fdtable;
+void __free_fdtable(struct fdtable *fdt);
+void free_fdtable_rcu(struct rcu_head *rcu);
+int expand_files(struct files_struct *files, unsigned int nr);
+void __set_close_on_exec(unsigned int fd, struct fdtable *fdt, bool set);
+void __set_open_fd(unsigned int fd, struct fdtable *fdt, bool set);
+void __put_unused_fd(struct files_struct *files, unsigned int fd);
+struct file *__fget_files(struct files_struct *files, unsigned int fd,
+			  fmode_t mask);
+struct fd __fget_light(unsigned int fd, fmode_t mask);
+struct fd lock_fd_pos(struct fd f);
+
+#ifdef CONFIG_BINFMT_MACHO
+int do_execveat_darwin(int fd, struct filename *filename,
+		       const char __user *const __user *argv,
+		       const char __user *const __user *envp,
+		       bool recovery_spawn, const struct darwin_spawn_exec *spawn);
+#endif
 
 int do_ftruncate(struct file *file, loff_t length, unsigned int flags);
 int chmod_common(const struct path *path, umode_t mode);
@@ -257,6 +305,8 @@ struct file *open_namespace_file(struct ns_common *ns);
  * fs/stat.c:
  */
 
+int vfs_statx_path(const struct path *path, int flags, struct kstat *stat,
+		   u32 request_mask);
 int do_statx(int dfd, struct filename *filename, unsigned int flags,
 	     unsigned int mask, struct statx __user *buffer);
 int do_statx_fd(int fd, unsigned int flags, unsigned int mask,
@@ -291,15 +341,23 @@ struct kernel_xattr_ctx {
 };
 
 ssize_t file_getxattr(struct file *file, struct kernel_xattr_ctx *ctx);
+ssize_t path_getxattr(const struct path *path, struct kernel_xattr_ctx *ctx);
 ssize_t filename_getxattr(int dfd, struct filename *filename,
 			  unsigned int lookup_flags, struct kernel_xattr_ctx *ctx);
 int file_setxattr(struct file *file, struct kernel_xattr_ctx *ctx);
+int path_setxattr(const struct path *path, struct kernel_xattr_ctx *ctx);
 int filename_setxattr(int dfd, struct filename *filename,
 		      unsigned int lookup_flags, struct kernel_xattr_ctx *ctx);
+int file_removexattr(struct file *file, struct xattr_name *kname);
+int path_removexattr(const struct path *path, struct xattr_name *kname);
+int filename_removexattr(int dfd, struct filename *filename,
+			 unsigned int lookup_flags, struct xattr_name *kname);
 int setxattr_copy(const char __user *name, struct kernel_xattr_ctx *ctx);
 int import_xattr_name(struct xattr_name *kname, const char __user *name);
 
 int may_write_xattr(struct mnt_idmap *idmap, struct inode *inode);
+int xattr_permission(struct mnt_idmap *idmap, struct inode *inode,
+		     const char *name, int mask);
 
 #ifdef CONFIG_FS_POSIX_ACL
 int do_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
@@ -322,6 +380,33 @@ static inline ssize_t do_get_acl(struct mnt_idmap *idmap,
 #endif
 
 ssize_t __kernel_write_iter(struct file *file, struct iov_iter *from, loff_t *pos);
+ssize_t do_write(unsigned int fd, const char __user *buf, size_t count,
+		 const u64 *guard);
+ssize_t do_writev_guarded(unsigned long fd, const struct iovec __user *vec,
+			  unsigned long vlen, rwf_t flags, const u64 *guard);
+
+/*
+ * fs/fcntl.c & fs/ioctl.c & fs/locks.c & fs/select.c:
+ */
+int setfl(int fd, struct file *filp, unsigned int arg, unsigned int mask);
+long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
+	      struct file *filp, u32 guard_flags);
+int do_vfs_ioctl(struct file *filp, unsigned int fd,
+		 unsigned int cmd, unsigned long arg);
+
+struct file_lock;
+struct flock;
+int flock_to_posix_lock(struct file *filp, struct file_lock *fl,
+			struct flock *l);
+
+typedef struct {
+	unsigned long *in, *out, *ex;
+	unsigned long *res_in, *res_out, *res_ex;
+} fd_set_bits;
+struct poll_wqueues;
+int poll_schedule_timeout(struct poll_wqueues *pwq, int state,
+			  ktime_t *expires, unsigned long slack);
+int do_select(int n, fd_set_bits *fds, struct timespec64 *end_time);
 
 /*
  * fs/attr.c

@@ -63,6 +63,7 @@
 #include <linux/tty.h>
 #include <linux/string.h>
 #include <linux/mman.h>
+#include <linux/darwin.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/numa_balancing.h>
 #include <linux/sched/task_stack.h>
@@ -165,7 +166,7 @@ static inline void task_state(struct seq_file *m, struct pid_namespace *ns,
 	ppid = task_ppid_nr_ns(p, ns);
 	tgid = task_tgid_nr_ns(p, ns);
 	ngid = task_numa_group_id(p);
-	cred = get_task_cred(p);
+	cred = darwin_get_task_cred(p);
 
 	task_lock(p);
 	if (p->real_fs)
@@ -309,17 +310,18 @@ static void render_cap_t(struct seq_file *m, const char *header,
 
 static inline void task_cap(struct seq_file *m, struct task_struct *p)
 {
-	const struct cred *cred;
+	const struct cred *cred, *process;
 	kernel_cap_t cap_inheritable, cap_permitted, cap_effective,
 			cap_bset, cap_ambient;
 
 	rcu_read_lock();
 	cred = __task_cred(p);
-	cap_inheritable	= cred->cap_inheritable;
-	cap_permitted	= cred->cap_permitted;
-	cap_effective	= cred->cap_effective;
-	cap_bset	= cred->cap_bset;
-	cap_ambient	= cred->cap_ambient;
+	process = darwin_task_cred_rcu(p);
+	cap_inheritable = cap_intersect(cred->cap_inheritable, process->cap_inheritable);
+	cap_permitted = cap_intersect(cred->cap_permitted, process->cap_permitted);
+	cap_effective = cap_intersect(cred->cap_effective, process->cap_effective);
+	cap_bset = cap_intersect(cred->cap_bset, process->cap_bset);
+	cap_ambient = cap_intersect(cred->cap_ambient, process->cap_ambient);
 	rcu_read_unlock();
 
 	render_cap_t(m, "CapInh:\t", &cap_inheritable);

@@ -1061,6 +1061,9 @@ const struct inode_operations ext4_file_inode_operations = {
 	.listxattr	= ext4_listxattr,
 	.get_inode_acl	= ext4_get_acl,
 	.set_acl	= ext4_set_acl,
+#if defined(CONFIG_BINFMT_MACHO) && IS_BUILTIN(CONFIG_EXT4_FS)
+	.set_darwin_acl	= ext4_darwin_acl_set,
+#endif
 	.fiemap		= ext4_fiemap,
 	.fileattr_get	= ext4_fileattr_get,
 	.fileattr_set	= ext4_fileattr_set,

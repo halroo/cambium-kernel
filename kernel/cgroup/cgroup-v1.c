@@ -6,6 +6,7 @@
 #include <linux/sort.h>
 #include <linux/delay.h>
 #include <linux/mm.h>
+#include <linux/darwin.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/magic.h>
@@ -520,7 +521,7 @@ static ssize_t __cgroup1_procs_write(struct kernfs_open_file *of,
 	 * credentials from file open to protect against inherited fd attacks.
 	 */
 	cred = of->file->f_cred;
-	tcred = get_task_cred(task);
+	tcred = darwin_get_task_cred(task);
 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
 	    !uid_eq(cred->euid, tcred->uid) &&
 	    !uid_eq(cred->euid, tcred->suid))

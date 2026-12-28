@@ -89,6 +89,7 @@
 #include <linux/rhashtable.h>
 
 #include <linux/uaccess.h>
+#include <linux/darwin.h>
 #include "util.h"
 
 /* One semaphore structure for each semaphore in the system. */
@@ -1194,6 +1195,9 @@ static void freeary(struct ipc_namespace *ns, struct kern_ipc_perm *ipcp)
 
 static unsigned long copy_semid_to_user(void __user *buf, struct semid64_ds *in, int version)
 {
+	if (darwin_sysv_ipc())
+		return darwin_sysv_copy_semid_to_user(buf, in);
+
 	switch (version) {
 	case IPC_64:
 		return copy_to_user(buf, in, sizeof(*in));
@@ -1255,6 +1259,10 @@ static int semctl_stat(struct ipc_namespace *ns, int semid,
 		}
 	}
 
+	err = security_sem_semctl(&sma->sem_perm, cmd);
+	if (err)
+		goto out_unlock;
+
 	/* see comment for SHM_STAT_ANY */
 	if (cmd == SEM_STAT_ANY)
 		audit_ipc_obj(&sma->sem_perm);
@@ -1263,10 +1271,6 @@ static int semctl_stat(struct ipc_namespace *ns, int semid,
 		if (ipcperms(ns, &sma->sem_perm, S_IRUGO))
 			goto out_unlock;
 	}
-
-	err = security_sem_semctl(&sma->sem_perm, cmd);
-	if (err)
-		goto out_unlock;
 
 	ipc_lock_object(&sma->sem_perm);
 
@@ -1365,13 +1369,13 @@ static int semctl_setval(struct ipc_namespace *ns, int semid, int semnum,
 	}
 
 
-	if (ipcperms(ns, &sma->sem_perm, S_IWUGO)) {
-		rcu_read_unlock();
-		return -EACCES;
-	}
-
 	err = security_sem_semctl(&sma->sem_perm, SETVAL);
 	if (err) {
+		rcu_read_unlock();
+		return err;
+	}
+
+	if (ipcperms(ns, &sma->sem_perm, S_IWUGO)) {
 		rcu_read_unlock();
 		return -EACCES;
 	}
@@ -1421,12 +1425,12 @@ static int semctl_main(struct ipc_namespace *ns, int semid, int semnum,
 
 	nsems = sma->sem_nsems;
 
-	err = -EACCES;
-	if (ipcperms(ns, &sma->sem_perm, cmd == SETALL ? S_IWUGO : S_IRUGO))
-		goto out_rcu_wakeup;
-
 	err = security_sem_semctl(&sma->sem_perm, cmd);
 	if (err)
+		goto out_rcu_wakeup;
+
+	err = -EACCES;
+	if (ipcperms(ns, &sma->sem_perm, cmd == SETALL ? S_IWUGO : S_IRUGO))
 		goto out_rcu_wakeup;
 
 	switch (cmd) {
@@ -1570,6 +1574,9 @@ out_free:
 static inline unsigned long
 copy_semid_from_user(struct semid64_ds *out, void __user *buf, int version)
 {
+	if (darwin_sysv_ipc())
+		return darwin_sysv_copy_semid_from_user(out, buf);
+
 	switch (version) {
 	case IPC_64:
 		if (copy_from_user(out, buf, sizeof(*out)))
@@ -2057,14 +2064,14 @@ long __do_semtimedop(int semid, struct sembuf *sops,
 		goto out;
 	}
 
-	error = -EACCES;
-	if (ipcperms(ns, &sma->sem_perm, alter ? S_IWUGO : S_IRUGO)) {
+	error = security_sem_semop(&sma->sem_perm, sops, nsops, alter);
+	if (error) {
 		rcu_read_unlock();
 		goto out;
 	}
 
-	error = security_sem_semop(&sma->sem_perm, sops, nsops, alter);
-	if (error) {
+	error = -EACCES;
+	if (ipcperms(ns, &sma->sem_perm, alter ? S_IWUGO : S_IRUGO)) {
 		rcu_read_unlock();
 		goto out;
 	}

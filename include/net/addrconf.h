@@ -115,6 +115,13 @@ void addrconf_cleanup(void);
 int addrconf_add_ifaddr(struct net *net, void __user *arg);
 int addrconf_del_ifaddr(struct net *net, void __user *arg);
 int addrconf_set_dstaddr(struct net *net, void __user *arg);
+int addrconf_kernel_add_ifaddr(struct net *net, struct net_device *dev,
+			       const struct in6_addr *addr,
+			       const struct in6_addr *peer,
+			       unsigned int plen);
+int addrconf_kernel_del_ifaddr(struct net *net, int ifindex,
+			       const struct in6_addr *addr,
+			       unsigned int plen);
 
 int ipv6_chk_addr(struct net *net, const struct in6_addr *addr,
 		  const struct net_device *dev, int strict);

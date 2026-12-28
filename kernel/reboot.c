@@ -296,6 +296,21 @@ static void do_kernel_restart_prepare(void)
  */
 void kernel_restart(char *cmd)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		/*
+		 * Pre-arm the hardware watchdog via do_kernel_restart_prepare()
+		 * before ksys_sync() so even a stalled block flush recovers,
+		 * then jump directly to emergency_restart() without calling
+		 * device_shutdown() (nvme_shutdown's NVME_CC_SHN_NORMAL and
+		 * apple_bce_shutdown cause Apple T2 BridgeOS to treat x86 as
+		 * powered down rather than executing an OS watchdog restart).
+		 */
+		do_kernel_restart_prepare();
+		ksys_sync();
+		pr_emerg("baremetal-guard: kernel_restart(%s) synced, triggering emergency_restart\n",
+			 cmd ? cmd : "");
+		emergency_restart();
+	}
 	kernel_restart_prepare(cmd);
 	do_kernel_restart_prepare();
 	migrate_to_reboot_cpu();
@@ -324,6 +339,11 @@ static void kernel_shutdown_prepare(enum system_states state)
  */
 void kernel_halt(void)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-guard: kernel_halt intercepted, forcing restart\n");
+		kernel_restart("halt-intercepted");
+		emergency_restart();
+	}
 	kernel_shutdown_prepare(SYSTEM_HALT);
 	migrate_to_reboot_cpu();
 	syscore_shutdown();
@@ -677,6 +697,12 @@ void do_kernel_power_off(void)
 {
 	struct sys_off_handler *sys_off = NULL;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-guard: do_kernel_power_off intercepted, forcing emergency_restart\n");
+		emergency_restart();
+		return;
+	}
+
 	/*
 	 * Register sys-off handlers for legacy PM callback. This allows
 	 * legacy PM callbacks temporary co-exist with the new sys-off API.
@@ -714,6 +740,11 @@ EXPORT_SYMBOL_GPL(kernel_can_power_off);
  */
 void kernel_power_off(void)
 {
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-guard: kernel_power_off intercepted, forcing restart\n");
+		kernel_restart("poweroff-intercepted");
+		emergency_restart();
+	}
 	kernel_shutdown_prepare(SYSTEM_POWER_OFF);
 	do_kernel_power_off_prepare();
 	migrate_to_reboot_cpu();
@@ -766,6 +797,13 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 	/* Instead of trying to make the power_off code look like
 	 * halt when pm_power_off is not set do it the easy way.
 	 */
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) &&
+	    (cmd == LINUX_REBOOT_CMD_POWER_OFF ||
+	     cmd == LINUX_REBOOT_CMD_HALT ||
+	     cmd == LINUX_REBOOT_CMD_SW_SUSPEND)) {
+		pr_emerg("baremetal-guard: sys_reboot(0x%x) intercepted, forcing RESTART\n", cmd);
+		cmd = LINUX_REBOOT_CMD_RESTART;
+	}
 	if ((cmd == LINUX_REBOOT_CMD_POWER_OFF) && !kernel_can_power_off()) {
 		poweroff_fallback_to_halt = true;
 		cmd = LINUX_REBOOT_CMD_HALT;
@@ -807,6 +845,11 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
 
 #ifdef CONFIG_KEXEC_CORE
 	case LINUX_REBOOT_CMD_KEXEC:
+		if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+			pr_warn_ratelimited("baremetal-guard: blocking sys_reboot(KEXEC)\n");
+			ret = -EPERM;
+			break;
+		}
 		ret = kernel_kexec();
 		break;
 #endif
@@ -873,6 +916,13 @@ static int __orderly_reboot(void)
 {
 	int ret;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-guard: orderly_reboot bypassing usermodehelper, forcing kernel_restart\n");
+		kernel_restart("orderly-reboot");
+		emergency_restart();
+		return 0;
+	}
+
 	ret = run_cmd(reboot_cmd);
 
 	if (ret) {
@@ -887,6 +937,11 @@ static int __orderly_reboot(void)
 static int __orderly_poweroff(bool force)
 {
 	int ret;
+
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_emerg("baremetal-guard: orderly_poweroff intercepted, forcing orderly_reboot\n");
+		return __orderly_reboot();
+	}
 
 	ret = run_cmd(poweroff_cmd);
 
@@ -1040,7 +1095,10 @@ void __hw_protection_trigger(const char *reason, int ms_until_forced,
 {
 	static atomic_t allow_proceed = ATOMIC_INIT(1);
 
-	if (action == HWPROT_ACT_DEFAULT)
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) ||
+	    action == HWPROT_ACT_REBOOT)
+		action = HWPROT_ACT_REBOOT;
+	else if (action == HWPROT_ACT_DEFAULT)
 		action = hw_protection_action;
 
 	pr_emerg("HARDWARE PROTECTION %s (%s)\n",

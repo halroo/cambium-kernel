@@ -3755,6 +3755,14 @@ Kernel parameters
 			[SECURITY] Choose order of LSM initialization. This
 			overrides CONFIG_LSM, and the "security=" parameter.
 
+	macho.nvram_prev_lang_kbd=
+			[BINFMT_MACHO] Supply a read-only firmware language and
+			keyboard value, for example en-US:0. Exposed as CFData
+			at IODeviceTree:/options, key prev-lang:kbd. Accepts
+			1..63 ASCII letters, digits, or -_.: characters.
+			Unset, invalid or repeated values leave the property
+			absent. This does not provide persistent NVRAM writes.
+
 	machtype=	[Loongson] Share the same kernel image file between
 			different yeeloong laptops.
 			Example: machtype=lemote-yeeloong-2f-7inch

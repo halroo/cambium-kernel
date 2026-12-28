@@ -18,6 +18,8 @@
 #include <linux/securebits.h>
 #include <linux/security.h>
 #include <linux/mount.h>
+#include <linux/darwin.h>
+#include <linux/shmem_fs.h>
 #include <linux/fcntl.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -86,6 +88,10 @@ int vfs_truncate(const struct path *path, loff_t length)
 
 	idmap = mnt_idmap(path->mnt);
 	error = inode_permission(idmap, inode, MAY_WRITE);
+	if (error)
+		return error;
+
+	error = darwin_acl_permission(idmap, inode, MAY_WRITE);
 	if (error)
 		return error;
 
@@ -165,9 +171,10 @@ int do_ftruncate(struct file *file, loff_t length, unsigned int flags)
 {
 	struct dentry *dentry = file->f_path.dentry;
 	struct inode *inode = dentry->d_inode;
+	bool darwin_shm = darwin_shm_backing(&file->f_path);
 	int error;
 
-	if (!S_ISREG(inode->i_mode) || !(file->f_mode & FMODE_WRITE))
+	if (!S_ISREG(inode->i_mode) || (!darwin_shm && !(file->f_mode & FMODE_WRITE)))
 		return -EINVAL;
 
 	/*
@@ -190,9 +197,18 @@ int do_ftruncate(struct file *file, loff_t length, unsigned int flags)
 	if (error)
 		return error;
 
+	if (darwin_shm) {
+		if (length < 0 || length > LLONG_MAX - (PAGE_SIZE - 1) ||
+		    !shmem_darwin_begin_allocate(inode))
+			return -EINVAL;
+		length = round_up(length, PAGE_SIZE);
+	}
 	scoped_guard(super_write, inode->i_sb)
-		return do_truncate(file_mnt_idmap(file), dentry, length,
-				   ATTR_MTIME | ATTR_CTIME, file);
+		error = do_truncate(file_mnt_idmap(file), dentry, length,
+				    ATTR_MTIME | ATTR_CTIME, file);
+	if (darwin_shm)
+		shmem_darwin_finish_allocate(inode, !error);
+	return error;
 }
 
 int ksys_ftruncate(unsigned int fd, loff_t length, unsigned int flags)
@@ -344,8 +360,11 @@ int vfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 	 * This implies that events are even created if the file size remains
 	 * unchanged, e.g. when using flag FALLOC_FL_KEEP_SIZE.
 	 */
-	if (ret == 0)
+	if (ret == 0) {
+		if (S_ISREG(inode->i_mode))
+			darwin_inode_cs_invalidate(inode);
 		fsnotify_modify(file);
+	}
 
 	file_end_write(file);
 	return ret;
@@ -384,7 +403,7 @@ COMPAT_SYSCALL_DEFINE6(fallocate, int, fd, int, mode, compat_arg_u64_dual(offset
  * Creating new credentials is expensive, so we try to skip doing it,
  * which we can if the result would match what we already got.
  */
-static bool access_need_override_creds(int flags)
+bool access_need_override_creds(int flags)
 {
 	const struct cred *cred;
 
@@ -411,7 +430,7 @@ static bool access_need_override_creds(int flags)
 	return false;
 }
 
-static const struct cred *access_override_creds(void)
+const struct cred *access_override_creds(void)
 {
 	struct cred *override_cred;
 
@@ -490,6 +509,10 @@ retry:
 		goto out;
 
 	inode = d_backing_inode(path.dentry);
+
+	res = security_path_access(&path, mode);
+	if (res)
+		goto out_path_release;
 
 	if ((mode & MAY_EXEC) && S_ISREG(inode->i_mode)) {
 		/*
@@ -588,6 +611,18 @@ SYSCALL_DEFINE1(fchdir, unsigned int, fd)
 	return error;
 }
 
+static int change_root(const struct path *path)
+{
+	int error = security_path_chroot(path);
+
+	if (error)
+		return error;
+	if (darwin_bsd_dispatch())
+		return darwin_set_fs_root(current->fs, path);
+	set_fs_root(current->fs, path);
+	return 0;
+}
+
 SYSCALL_DEFINE1(chroot, const char __user *, filename)
 {
 	struct path path;
@@ -606,9 +641,7 @@ retry:
 	error = -EPERM;
 	if (!ns_capable(current_user_ns(), CAP_SYS_CHROOT))
 		goto dput_and_out;
-	error = security_path_chroot(&path);
-	if (!error)
-		set_fs_root(current->fs, &path);
+	error = change_root(&path);
 dput_and_out:
 	path_put(&path);
 	if (retry_estale(error, lookup_flags)) {
@@ -657,9 +690,7 @@ SYSCALL_DEFINE2(fchroot, int, fd, unsigned int, flags)
 		path_get(&path);
 	}
 
-	error = security_path_chroot(&path);
-	if (!error)
-		set_fs_root(current->fs, &path);
+	error = change_root(&path);
 	path_put(&path);
 	return error;
 }
@@ -683,6 +714,9 @@ retry_deleg:
 		goto out_unlock;
 	newattrs.ia_mode = (mode & S_IALLUGO) | (inode->i_mode & ~S_IALLUGO);
 	newattrs.ia_valid = ATTR_MODE | ATTR_CTIME;
+	if (IS_ENABLED(CONFIG_BINFMT_MACHO) && darwin_bsd_dispatch() &&
+	    S_ISLNK(inode->i_mode))
+		newattrs.ia_valid |= ATTR_MACHO_SYMLINK_MODE;
 	error = notify_change(mnt_idmap(path->mnt), path->dentry,
 			      &newattrs, &delegated_inode);
 out_unlock:
@@ -705,12 +739,21 @@ int vfs_fchmod(struct file *file, umode_t mode)
 
 SYSCALL_DEFINE2(fchmod, unsigned int, fd, umode_t, mode)
 {
-	CLASS(fd, f)(fd);
+	if (IS_ENABLED(CONFIG_BINFMT_MACHO) && darwin_bsd_dispatch()) {
+		CLASS(fd_raw, f)(fd);
 
-	if (fd_empty(f))
-		return -EBADF;
+		if (fd_empty(f))
+			return -EBADF;
+		return vfs_fchmod(fd_file(f), mode);
+	}
+	{
+		CLASS(fd, f)(fd);
 
-	return vfs_fchmod(fd_file(f), mode);
+		if (fd_empty(f))
+			return -EBADF;
+
+		return vfs_fchmod(fd_file(f), mode);
+	}
 }
 
 static int do_fchmodat(int dfd, const char __user *filename, umode_t mode,
@@ -894,12 +937,21 @@ int vfs_fchown(struct file *file, uid_t user, gid_t group)
 
 int ksys_fchown(unsigned int fd, uid_t user, gid_t group)
 {
-	CLASS(fd, f)(fd);
+	if (IS_ENABLED(CONFIG_BINFMT_MACHO) && darwin_bsd_dispatch()) {
+		CLASS(fd_raw, f)(fd);
 
-	if (fd_empty(f))
-		return -EBADF;
+		if (fd_empty(f))
+			return -EBADF;
+		return vfs_fchown(fd_file(f), user, group);
+	}
+	{
+		CLASS(fd, f)(fd);
 
-	return vfs_fchown(fd_file(f), user, group);
+		if (fd_empty(f))
+			return -EBADF;
+
+		return vfs_fchown(fd_file(f), user, group);
+	}
 }
 
 SYSCALL_DEFINE3(fchown, unsigned int, fd, uid_t, user, gid_t, group)
@@ -958,6 +1010,7 @@ static int do_dentry_open(struct file *f,
 		if (unlikely(error))
 			goto cleanup_file;
 		f->f_mode |= FMODE_WRITER;
+		darwin_inode_cs_invalidate(inode);
 	}
 
 	/* POSIX.1-2008/SUSv4 Section XSI 2.9.7 */
@@ -1206,6 +1259,11 @@ inline int build_open_flags(const struct open_how *how, struct open_flags *op)
 	int lookup_flags = 0;
 	int acc_mode = ACC_MODE(flags);
 
+#ifdef CONFIG_BINFMT_MACHO
+	op->macho_flock = 0;
+	op->macho_symlink = false;
+#endif
+
 	BUILD_BUG_ON_MSG(upper_32_bits(VALID_OPEN_FLAGS),
 			 "VALID_OPEN_FLAGS must fit in 32 bits");
 	/* The whole point: OPENAT2_REGULAR must be unrepresentable in int. */
@@ -1415,6 +1473,18 @@ static int do_sys_openat2(int dfd, const char __user *filename,
 		return err;
 
 	CLASS(filename_flags, name)(filename, op.lookup_flags);
+#ifdef CONFIG_BINFMT_MACHO
+	if (unlikely(darwin_mm_active(current->mm))) {
+		struct darwin_open_file_info info = {};
+
+		FD_PREPARE(fdf, how->flags, macho_file_open(dfd, name, &op, current->files, &info));
+		if (fdf.err)
+			return fdf.err;
+		if (info.cloexec)
+			macho_set_reserved_cloexec(fd_prepare_fd(fdf));
+		return fd_publish(fdf);
+	}
+#endif
 	return FD_ADD(how->flags, do_file_open(dfd, name, &op));
 }
 
@@ -1524,6 +1594,11 @@ static int filp_flush(struct file *filp, fl_owner_t id)
 		dnotify_flush(filp, id);
 		locks_remove_posix(filp, id);
 	}
+#ifdef CONFIG_BINFMT_MACHO
+	if (unlikely(READ_ONCE(filp->f_darwin_fse_state) == 2 &&
+		     file_count(filp) == 1))
+		darwin_fsevents_file_close(filp);
+#endif
 	return retval;
 }
 
@@ -1543,14 +1618,14 @@ EXPORT_SYMBOL(filp_close);
  * releasing the fd. This ensures that one clone task can't release
  * an fd while another clone is opening it.
  */
-SYSCALL_DEFINE1(close, unsigned int, fd)
+int close_fd_user(unsigned int fd, const u64 *guard)
 {
 	int retval;
 	struct file *file;
 
-	file = file_close_fd(fd);
-	if (!file)
-		return -EBADF;
+	file = file_take_fd(fd, guard);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
 
 	retval = filp_flush(file, current->files);
 
@@ -1571,6 +1646,11 @@ SYSCALL_DEFINE1(close, unsigned int, fd)
 		retval = -EINTR;
 
 	return retval;
+}
+
+SYSCALL_DEFINE1(close, unsigned int, fd)
+{
+	return close_fd_user(fd, NULL);
 }
 
 /*

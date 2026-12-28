@@ -378,6 +378,8 @@ static int madvise_cold_or_pageout_pte_range(pmd_t *pmd,
 
 	if (fatal_signal_pending(current))
 		return -EINTR;
+	if (pmd_is_macho_shared_borrow(mm, *pmd))
+		return 0;
 
 	pageout_anon_only_filter = pageout && !vma_is_anonymous(vma) &&
 					!can_do_file_pageout(vma);
@@ -676,6 +678,8 @@ static int madvise_free_pte_range(pmd_t *pmd, unsigned long addr,
 	int nr, max_nr;
 
 	next = pmd_addr_end(addr, end);
+	if (pmd_is_macho_shared_borrow(mm, *pmd))
+		return 0;
 	if (pmd_trans_huge(*pmd))
 		if (madvise_free_huge_pmd(tlb, vma, pmd, addr, next))
 			return 0;
@@ -1311,8 +1315,8 @@ static bool can_madvise_modify(struct madvise_behavior *madv_behavior)
 {
 	struct vm_area_struct *vma = madv_behavior->vma;
 
-	/* If the VMA isn't sealed we're good. */
-	if (!vma_is_sealed(vma))
+	/* If the VMA isn't sealed or Darwin permanent we're good. */
+	if (!vma_is_sealed(vma) && !vma_is_macho_permanent(vma))
 		return true;
 
 	/* For a sealed VMA, we only care about discard operations. */
@@ -2027,6 +2031,36 @@ int do_madvise(struct mm_struct *mm, unsigned long start, size_t len_in, int beh
 	madvise_unlock(&madv_behavior);
 
 	return error;
+}
+
+long madvise_cold_vma(struct vm_area_struct *vma, unsigned long start,
+		      unsigned long end)
+{
+	struct madvise_behavior advice = {
+		.mm = vma->vm_mm,
+		.vma = vma,
+		.lock_mode = MADVISE_MMAP_READ_LOCK,
+		.range = { .start = start, .end = end },
+	};
+
+	return madvise_cold(&advice);
+}
+
+int madvise_free_vma(struct mm_struct *mm, struct vm_area_struct *vma,
+		     struct mmu_gather *tlb, unsigned long start,
+		     unsigned long end, bool vma_read_locked)
+{
+	struct madvise_behavior advice = {
+		.mm = mm,
+		.vma = vma,
+		.behavior = MADV_FREE,
+		.lock_mode = vma_read_locked ? MADVISE_VMA_READ_LOCK :
+					       MADVISE_MMAP_READ_LOCK,
+		.tlb = tlb,
+		.range = { .start = start, .end = end },
+	};
+
+	return madvise_free_single_vma(&advice);
 }
 
 SYSCALL_DEFINE3(madvise, unsigned long, start, size_t, len_in, int, behavior)

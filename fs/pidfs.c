@@ -9,6 +9,7 @@
 #include <linux/mount.h>
 #include <linux/pid.h>
 #include <linux/pidfs.h>
+#include <linux/darwin.h>
 #include <linux/sched/signal.h>
 #include <linux/signal.h>
 #include <linux/pid_namespace.h>
@@ -441,7 +442,7 @@ again:
 		goto copy_out;
 	}
 
-	c = get_task_cred(task);
+	c = darwin_get_task_cred(task);
 	if (!c)
 		return -ESRCH;
 

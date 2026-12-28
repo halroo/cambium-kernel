@@ -10,6 +10,7 @@
 #include <linux/bitmap.h>
 #include <linux/security.h>
 #include <linux/file.h>
+#include <linux/darwin.h>
 #include <linux/seq_file.h>
 #include <linux/fs.h>
 #include <linux/filelock.h>
@@ -112,11 +113,37 @@ static const struct file_operations proc_fdinfo_file_operations = {
 	.release	= single_release,
 };
 
-static bool tid_fd_mode(struct task_struct *task, unsigned fd, fmode_t *mode)
+static struct file *proc_fget_task(struct task_struct *task, unsigned int fd,
+				    bool link, struct darwin_fd_link *fd_link)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	struct files_struct *files = link ? namei_macho_fd_files(task) : NULL;
+
+	if (files) {
+		struct file *file;
+
+		spin_lock(&files->file_lock);
+		file = files_lookup_fd_locked(files, fd);
+		if (file) {
+			if (fd_link) {
+				fd_link->file = file;
+				fd_link->guard_flags = darwin_fd_guard_flags(files_fdtable(files), fd);
+				fd_link->cloexec = close_on_exec(fd, files);
+			}
+			get_file(file);
+		}
+		spin_unlock(&files->file_lock);
+		return file;
+	}
+#endif
+	return fget_task(task, fd);
+}
+
+static bool tid_fd_mode(struct task_struct *task, unsigned int fd, fmode_t *mode, bool link)
 {
 	struct file *file;
 
-	file = fget_task(task, fd);
+	file = proc_fget_task(task, fd, link, NULL);
 	if (file) {
 		*mode = file->f_mode;
 		fput(file);
@@ -155,9 +182,16 @@ static int tid_fd_revalidate(struct inode *dir, const struct qstr *name,
 	fd = proc_fd(inode);
 
 	if (task) {
+		bool link = S_ISLNK(inode->i_mode);
 		fmode_t f_mode;
-		if (tid_fd_mode(task, fd, &f_mode)) {
-			tid_fd_update_inode(task, inode, f_mode);
+
+		if (tid_fd_mode(task, fd, &f_mode, link)) {
+#ifdef CONFIG_BINFMT_MACHO
+			struct files_struct *files = link ? namei_macho_fd_files(task) : NULL;
+
+			if (!files || files == current->files)
+#endif
+				tid_fd_update_inode(task, inode, f_mode);
 			put_task_struct(task);
 			return 1;
 		}
@@ -177,12 +211,17 @@ static int proc_fd_link(struct dentry *dentry, struct path *path,
 	int ret = -ENOENT;
 	unsigned int fd = proc_fd(d_inode(dentry));
 	struct file *fd_file;
+	struct darwin_fd_link fd_link = {};
 
-	fd_file = fget_task(task, fd);
+	fd_file = proc_fget_task(task, fd, true, &fd_link);
 	if (fd_file) {
 		*path = fd_file->f_path;
 		path_get(&fd_file->f_path);
 		ret = 0;
+#ifdef CONFIG_BINFMT_MACHO
+		if (fd_link.file)
+			namei_macho_fd_link(&fd_link);
+#endif
 		fput(fd_file);
 	}
 
@@ -224,15 +263,30 @@ static struct dentry *proc_lookupfd_common(struct inode *dir,
 {
 	struct task_struct *task = get_proc_task(dir);
 	struct fd_data data = {.fd = name_to_int(&dentry->d_name)};
+	bool link = instantiate == proc_fd_instantiate;
 	struct dentry *result = ERR_PTR(-ENOENT);
+#ifdef CONFIG_BINFMT_MACHO
+	struct files_struct *files;
+#endif
 
 	if (!task)
 		goto out_no_task;
 	if (data.fd == ~0U)
 		goto out;
-	if (!tid_fd_mode(task, data.fd, &data.mode))
+	if (!tid_fd_mode(task, data.fd, &data.mode, link))
 		goto out;
 
+#ifdef CONFIG_BINFMT_MACHO
+	files = link ? namei_macho_fd_files(task) : NULL;
+	if (files && files != current->files) {
+		struct file *published = fget_task(task, data.fd);
+
+		/* Keep the shared inode metadata tied to the published table. */
+		data.mode = published ? published->f_mode : 0;
+		if (published)
+			fput(published);
+	}
+#endif
 	result = instantiate(dentry, task, &data);
 out:
 	put_task_struct(task);

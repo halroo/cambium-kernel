@@ -854,6 +854,14 @@ struct dma_buf *dma_buf_get(int fd)
 }
 EXPORT_SYMBOL_NS_GPL(dma_buf_get, "DMA_BUF");
 
+struct dma_buf *dma_buf_from_file(struct file *file)
+{
+	if (!file || !is_dma_buf_file(file))
+		return NULL;
+	return file->private_data;
+}
+EXPORT_SYMBOL_NS_GPL(dma_buf_from_file, "DMA_BUF");
+
 /**
  * dma_buf_put - decreases refcount of the buffer
  * @dmabuf:	[in]	buffer to reduce refcount of

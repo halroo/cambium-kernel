@@ -469,6 +469,7 @@ void drm_file_update_pid(struct drm_file *);
 
 struct drm_minor *drm_minor_acquire(struct xarray *minors_xa, unsigned int minor_id);
 void drm_minor_release(struct drm_minor *minor);
+struct drm_device *drm_file_render_device(struct file *file);
 
 int drm_open(struct inode *inode, struct file *filp);
 int drm_open_helper(struct file *filp, struct drm_minor *minor);

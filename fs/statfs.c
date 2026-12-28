@@ -103,7 +103,9 @@ int user_statfs(const char __user *pathname, struct kstatfs *st)
 retry:
 	error = filename_lookup(AT_FDCWD, name, lookup_flags, &path, NULL);
 	if (!error) {
-		error = vfs_statfs(&path, st);
+		error = security_path_statfs(&path);
+		if (!error)
+			error = vfs_statfs(&path, st);
 		path_put(&path);
 		if (retry_estale(error, lookup_flags)) {
 			lookup_flags |= LOOKUP_REVAL;

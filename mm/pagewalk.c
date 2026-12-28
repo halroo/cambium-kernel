@@ -128,6 +128,27 @@ static int walk_pmd_range(pud_t *pud, unsigned long addr, unsigned long end,
 again:
 		walk->action = ACTION_SUBTREE;
 		next = pmd_addr_end(addr, end);
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+		if (has_install && pmd_is_macho_shared_borrow_addr(walk->mm, addr, *pmd)) {
+			spinlock_t *pml = pmd_lock(walk->mm, pmd);
+			bool cleared = false;
+
+			if (pmd_is_macho_shared_borrow(walk->mm, *pmd)) {
+				macho_borrow_pmd_clear(pmd);
+				cleared = true;
+			}
+			spin_unlock(pml);
+			if (cleared) {
+				if (walk->vma)
+					flush_tlb_range(walk->vma, addr & PMD_MASK,
+							(addr & PMD_MASK) + PMD_SIZE);
+				else
+					flush_tlb_mm_range(walk->mm, addr & PMD_MASK,
+							   (addr & PMD_MASK) + PMD_SIZE,
+							   PAGE_SHIFT, true);
+			}
+		}
+#endif
 		if (pmd_none(*pmd)) {
 			if (has_install)
 				err = __pte_alloc(walk->mm, pmd);
@@ -152,6 +173,36 @@ again:
 			goto again;
 		if (walk->action == ACTION_CONTINUE)
 			continue;
+
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+		if ((ops->walk_lock == PGWALK_WRLOCK ||
+		     ops->walk_lock == PGWALK_WRLOCK_VERIFY) &&
+		    pmd_is_macho_shared_borrow_addr(walk->mm, addr, *pmd)) {
+			spinlock_t *pml;
+			bool cleared = false;
+
+			if (walk->vma) {
+				vma_start_write(walk->vma);
+				vma_clear_flags(walk->vma, VMA_MACHO_SHARED_PMD_BIT);
+			}
+			pml = pmd_lock(walk->mm, pmd);
+			if (pmd_is_macho_shared_borrow(walk->mm, *pmd)) {
+				macho_borrow_pmd_clear(pmd);
+				cleared = true;
+			}
+			spin_unlock(pml);
+			if (cleared) {
+				if (walk->vma)
+					flush_tlb_range(walk->vma, addr & PMD_MASK,
+							(addr & PMD_MASK) + PMD_SIZE);
+				else
+					flush_tlb_mm_range(walk->mm, addr & PMD_MASK,
+							   (addr & PMD_MASK) + PMD_SIZE,
+							   PAGE_SHIFT, true);
+				continue;
+			}
+		}
+#endif
 
 		if (!has_handler) { /* No handlers for lower page tables. */
 			if (!has_install)

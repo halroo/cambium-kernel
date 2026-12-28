@@ -13,6 +13,7 @@
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
 #include <linux/ksm.h>
+#include <linux/darwin.h>
 #include <linux/mman.h>
 #include <linux/swap.h>
 #include <linux/capability.h>
@@ -367,6 +368,12 @@ static bool move_normal_pmd(struct pagetable_move_control *pmc,
 		return false;
 	if (!uffd_supports_page_table_move(pmc))
 		return false;
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+	if (unlikely(pmc->old_addr >= MACHO_SHARED_REGION_START_ADDR &&
+		     pmc->old_addr < MACHO_SHARED_REGION_END_ADDR) &&
+	    darwin_mm_has_shared_snapshot(mm))
+		return false;
+#endif
 	/*
 	 * The destination pmd shouldn't be established, free_pgtables()
 	 * should have released it.
@@ -436,6 +443,12 @@ static bool move_normal_pud(struct pagetable_move_control *pmc,
 		return false;
 	if (!uffd_supports_page_table_move(pmc))
 		return false;
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+	if (unlikely(pmc->old_addr >= MACHO_SHARED_REGION_START_ADDR &&
+		     pmc->old_addr < MACHO_SHARED_REGION_END_ADDR) &&
+	    darwin_mm_has_shared_snapshot(mm))
+		return false;
+#endif
 	/*
 	 * The destination pud shouldn't be established, free_pgtables()
 	 * should have released it.
@@ -844,6 +857,21 @@ unsigned long move_page_tables(struct pagetable_move_control *pmc)
 		new_pmd = alloc_new_pmd(mm, pmc->new_addr);
 		if (!new_pmd)
 			break;
+#if defined(CONFIG_BINFMT_MACHO) && defined(CONFIG_SPLIT_PTE_PTLOCKS)
+		if (pmd_is_macho_shared_borrow_addr(mm, pmc->old_addr, *old_pmd)) {
+			spinlock_t *pml = pmd_lock(mm, old_pmd);
+
+			if (pmd_is_macho_shared_borrow(mm, *old_pmd)) {
+				macho_borrow_pmd_clear(old_pmd);
+				spin_unlock(pml);
+				flush_tlb_range(pmc->old,
+						pmc->old_addr & PMD_MASK,
+						(pmc->old_addr & PMD_MASK) + PMD_SIZE);
+			} else {
+				spin_unlock(pml);
+			}
+		}
+#endif
 again:
 		if (pmd_is_huge(*old_pmd)) {
 			if (extent == HPAGE_PMD_SIZE &&
@@ -1305,6 +1333,10 @@ static int copy_vma_and_data(struct vma_remap_struct *vrm,
 	vrm->vma = vma;
 	pmc.old = vma;
 	pmc.new = new_vma;
+#ifdef CONFIG_BINFMT_MACHO
+	vma_clear_flags(vma, VMA_MACHO_SHARED_PMD_BIT);
+	vma_clear_flags(new_vma, VMA_MACHO_SHARED_PMD_BIT);
+#endif
 
 	moved_len = move_page_tables(&pmc);
 	if (moved_len < vrm->old_len)
@@ -1788,8 +1820,8 @@ static int check_prep_vma(struct vma_remap_struct *vrm)
 	if (!vma)
 		return -EFAULT;
 
-	/* If mseal()'d, mremap() is prohibited. */
-	if (vma_is_sealed(vma))
+	/* If mseal()'d or Darwin permanent, mremap() is prohibited. */
+	if (vma_is_sealed(vma) || vma_is_macho_permanent(vma))
 		return -EPERM;
 
 	/* Align to hugetlb page size, if required. */

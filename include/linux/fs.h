@@ -188,6 +188,8 @@ typedef int (dio_iodone_t)(struct kiocb *iocb, loff_t offset,
 
 /* File does not contribute to nr_files count */
 #define FMODE_NOACCOUNT		((__force fmode_t)(1 << 29))
+#define FMODE_MACHO_EVTONLY	((__force fmode_t)(1U << 30))
+#define FMODE_MACHO_NOSIGPIPE	((__force fmode_t)(1U << 31))
 
 /*
  * The two FMODE_NONOTIFY* define which fsnotify events should not be generated
@@ -237,6 +239,11 @@ typedef int (dio_iodone_t)(struct kiocb *iocb, loff_t offset,
 #define ATTR_TIMES_SET	(1 << 16)
 #define ATTR_TOUCH	(1 << 17)
 #define ATTR_DELEG	(1 << 18) /* Delegated attrs. Don't break write delegations */
+#define ATTR_MACHO_SYMLINK_MODE (1 << 19) /* Darwin chmod on tmpfs link metadata */
+#define ATTR_MACHO_FLAGS (1 << 20) /* Darwin BSD flags */
+#define ATTR_BTIME	(1 << 21) /* Explicit creation time */
+#define ATTR_MACHO_TIMES (1 << 22) /* Darwin setattrlist time authorization */
+#define MACHO_BSD_FLAGS_XATTR_NAME "darwin.bsd_flags"
 
 /*
  * Whiteout is represented by a char device.  The following constants define the
@@ -257,6 +264,9 @@ typedef int (dio_iodone_t)(struct kiocb *iocb, loff_t offset,
 struct iattr {
 	unsigned int	ia_valid;
 	umode_t		ia_mode;
+#ifdef CONFIG_BINFMT_MACHO
+	u32		ia_macho_flags;
+#endif
 	/*
 	 * The two anonymous unions wrap structures with the same member.
 	 *
@@ -281,6 +291,7 @@ struct iattr {
 	struct timespec64 ia_atime;
 	struct timespec64 ia_mtime;
 	struct timespec64 ia_ctime;
+	struct timespec64 ia_btime;
 
 	/*
 	 * Not an attribute, but an auxiliary info for filesystems wanting to
@@ -598,6 +609,7 @@ static inline void mapping_allow_writable(struct address_space *mapping)
 #endif
 
 struct posix_acl;
+struct darwin_inode;
 #define ACL_NOT_CACHED ((void *)(-1))
 /*
  * ACL_DONT_CACHE is for stacked filesystems, that rely on underlying fs to
@@ -780,6 +792,9 @@ struct inode {
 
 	/* Stat data, not accessed from path walking */
 	u64			i_ino;
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_inode __rcu *i_darwin;
+#endif
 	/*
 	 * Filesystems may only read i_nlink directly.  They shall use the
 	 * following functions for modification:
@@ -1293,6 +1308,10 @@ struct file {
 		freeptr_t		f_freeptr;
 	};
 	file_ref_t			f_ref;
+#ifdef CONFIG_BINFMT_MACHO
+	bool				f_darwin_was_written;
+	u8				f_darwin_fse_state;
+#endif
 	/* --- cacheline 3 boundary (192 bytes) --- */
 } __randomize_layout
   __attribute__((aligned(4)));	/* lest something weird decides that 2 is OK */
@@ -2034,6 +2053,9 @@ struct inode_operations {
 				     int);
 	int (*set_acl)(struct mnt_idmap *, struct dentry *,
 		       struct posix_acl *, int);
+#ifdef CONFIG_BINFMT_MACHO
+	int (*set_darwin_acl)(struct inode *, u32 rights);
+#endif
 	int (*fileattr_set)(struct mnt_idmap *idmap,
 			    struct dentry *dentry, struct file_kattr *fa);
 	int (*fileattr_get)(struct dentry *dentry, struct file_kattr *fa);
@@ -2120,6 +2142,9 @@ extern loff_t vfs_dedupe_file_range_one(struct file *src_file, loff_t src_pos,
 #define S_VERITY	(1 << 16) /* Verity file (using fs/verity/) */
 #define S_KERNEL_FILE	(1 << 17) /* File is in use by the kernel (eg. fs/cachefiles) */
 #define S_ANON_INODE	(1 << 19) /* Inode is an anonymous inode */
+#define S_MACHO_NOUNLINK (1 << 20) /* Darwin removal and rename protection */
+#define S_MACHO_DATAVAULT (1 << 21) /* Darwin data-vault metadata */
+#define S_MACHO_HIDDEN	(1 << 22) /* Darwin UF_HIDDEN metadata on tmpfs */
 
 /*
  * Note that nosuid etc flags are inode-specific: setting some file-system
@@ -2148,6 +2173,8 @@ extern loff_t vfs_dedupe_file_range_one(struct file *src_file, loff_t src_pos,
 #define IS_NOQUOTA(inode)	((inode)->i_flags & S_NOQUOTA)
 #define IS_APPEND(inode)	((inode)->i_flags & S_APPEND)
 #define IS_IMMUTABLE(inode)	((inode)->i_flags & S_IMMUTABLE)
+#define IS_MACHO_NOUNLINK(inode) (IS_ENABLED(CONFIG_BINFMT_MACHO) && \
+				 (READ_ONCE((inode)->i_flags) & S_MACHO_NOUNLINK))
 
 #ifdef CONFIG_FS_POSIX_ACL
 #define IS_POSIXACL(inode)	__IS_FLG(inode, SB_POSIXACL)
@@ -2376,6 +2403,8 @@ struct super_block *sget_dev(struct fs_context *fc, dev_t dev);
 extern int register_filesystem(struct file_system_type *);
 extern int unregister_filesystem(struct file_system_type *);
 extern int vfs_statfs(const struct path *, struct kstatfs *);
+int vfs_get_fslabel(const struct path *path, char *label);
+int vfs_set_fslabel(const struct path *path, const char *label);
 extern int user_statfs(const char __user *, struct kstatfs *);
 extern int fd_statfs(int, struct kstatfs *);
 extern __printf(2, 3)
@@ -2454,6 +2483,10 @@ struct audit_names;
 struct __filename_head {
 	const char		*name;	/* pointer to actual string */
 	int			refcnt;
+#ifdef CONFIG_BINFMT_MACHO
+	s16			macho_resolve;
+	u8			macho_path_offset;
+#endif
 	struct audit_names	*aname;
 };
 #define EMBEDDED_NAME_MAX	(192 - sizeof(struct __filename_head))
@@ -2667,9 +2700,15 @@ static inline int file_write_and_wait(struct file *file)
 	return file_write_and_wait_range(file, 0, LLONG_MAX);
 }
 
+/* Optional high-bit flags in ->fsync() datasync for filesystems that opt in */
+#define VFS_FSYNC_DATASYNC	0x0001
+#define VFS_FSYNC_ORDERED	0x0002	/* Host-to-controller ordered sync */
+#define VFS_FSYNC_FULLFLUSH	0x0004	/* Physical media volatile-cache flush */
+
 extern int vfs_fsync_range(struct file *file, loff_t start, loff_t end,
 			   int datasync);
 extern int vfs_fsync(struct file *file, int datasync);
+extern int vfs_fsync_darwin(struct file *file, int datasync, bool full_flush);
 
 extern int sync_file_range(struct file *file, loff_t offset, loff_t nbytes,
 				unsigned int flags);
@@ -3446,6 +3485,8 @@ static inline int iocb_flags(struct file *file)
 		res |= IOCB_DSYNC;
 	if (file->f_flags & __O_SYNC)
 		res |= IOCB_SYNC;
+	if (READ_ONCE(file->f_mode) & FMODE_MACHO_NOSIGPIPE)
+		res |= IOCB_NOSIGNAL;
 	return res;
 }
 

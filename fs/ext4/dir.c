@@ -127,6 +127,12 @@ int __ext4_check_dir_entry(const char *function, unsigned int line,
 	return 1;
 }
 
+#define EXT4_MACHO_SYNTH_POS_BASE	0x7fffffff00000000LL
+
+static inline int is_32bit_api(void);
+static inline loff_t ext4_get_htree_eof(struct file *filp);
+static int ext4_dx_readdir(struct file *file, struct dir_context *ctx);
+
 static int ext4_readdir(struct file *file, struct dir_context *ctx)
 {
 	unsigned int offset;
@@ -139,16 +145,38 @@ static int ext4_readdir(struct file *file, struct dir_context *ctx)
 	struct fscrypt_str fstr = FSTR_INIT(NULL, 0);
 	struct dir_private_info *info = file->private_data;
 	bool has_csum = ext4_has_feature_metadata_csum(sb);
+	bool has_synth = ext4_macho_has_synth_symlinks(inode) &&
+			 !is_32bit_api() && !(file->f_mode & FMODE_32BITHASH);
 
 	err = fscrypt_prepare_readdir(inode);
 	if (err)
 		return err;
 
 	if (is_dx_dir(inode)) {
+		loff_t dx_eof = ext4_get_htree_eof(file);
+
+		if (has_synth) {
+			if (ctx->pos >= dx_eof)
+				return 0;
+			if (ctx->pos < EXT4_MACHO_SYNTH_POS_BASE) {
+				err = ext4_dx_readdir(file, ctx);
+				if (err == ERR_BAD_DX_DIR)
+					goto bad_dx_dir;
+				if (err || ctx->pos != dx_eof)
+					return err;
+				ctx->pos = EXT4_MACHO_SYNTH_POS_BASE;
+			}
+			err = ext4_macho_emit_synth_symlinks(
+				inode, ctx, EXT4_MACHO_SYNTH_POS_BASE, dx_eof);
+			if (info)
+				info->last_pos = ctx->pos;
+			return err;
+		}
 		err = ext4_dx_readdir(file, ctx);
 		if (err != ERR_BAD_DX_DIR)
 			return err;
 
+bad_dx_dir:
 		/* Can we just clear INDEX flag to ignore htree information? */
 		if (!has_csum) {
 			/*
@@ -161,10 +189,19 @@ static int ext4_readdir(struct file *file, struct dir_context *ctx)
 
 	if (ext4_has_inline_data(inode)) {
 		int has_inline_data = 1;
-		err = ext4_read_inline_dir(file, ctx,
-					   &has_inline_data);
-		if (has_inline_data)
-			return err;
+		if (!has_synth || ctx->pos < inode->i_size) {
+			err = ext4_read_inline_dir(file, ctx,
+						   &has_inline_data);
+			if (has_inline_data &&
+			    (err || !has_synth || ctx->pos < inode->i_size))
+				return err;
+		}
+		if (has_inline_data && has_synth)
+			return ext4_macho_emit_synth_symlinks(
+				inode, ctx,
+				max_t(loff_t, inode->i_size + 1,
+				      EXT4_MACHO_SYNTH_POS_BASE),
+				EXT4_HTREE_EOF_64BIT);
 	}
 
 	if (IS_ENCRYPTED(inode)) {
@@ -332,6 +369,14 @@ next_block:
 			goto done;
 		brelse(bh);
 		bh = NULL;
+	}
+	if (has_synth && ctx->pos >= inode->i_size) {
+		err = ext4_macho_emit_synth_symlinks(
+			inode, ctx,
+			max_t(loff_t, inode->i_size + 1,
+			      EXT4_MACHO_SYNTH_POS_BASE),
+			EXT4_HTREE_EOF_64BIT);
+		goto errout;
 	}
 done:
 	err = 0;

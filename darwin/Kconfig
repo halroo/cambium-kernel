@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: GPL-2.0-only OR MIT
+
+menu "Darwin Compatibility Subsystem"
+
+config BINFMT_MACHO
+	bool "Experimental x86-64 Mach-O binary support"
+	depends on X86_64 && !IA32_EMULATION && !X86_VSYSCALL_EMULATION
+	select CRYPTO
+	select CRYPTO_BLOWFISH
+	select CRYPTO_LIB_SHA1
+	select CRYPTO_LIB_SHA256
+	select CRYPTO_LIB_SHA512
+	select FSNOTIFY
+	select FS_STACK
+	select IRQ_WORK
+	select MEMFD_CREATE
+	select MMU_NOTIFIER
+	help
+	  Enable a restricted loader for freestanding x86-64 Mach-O
+	  executables and Darwin system call, Mach IPC, and IOKit
+	  compatibility support.
+
+config DARWIN_25G342_SYSTEM_ROOT
+	string "Measured 25G342 Intel desktop System verity root"
+	depends on BINFMT_MACHO
+	default "88aaa0060827f2776fdb64d6d019a127e6e13a942232cbcbd9b0f783cffd3fef"
+	help
+	  Pin one sealed System volume at kernel build time. Re-measure after
+	  changing the composed volume. This does not change the Preboot,
+	  platform trust cache or executable identity requirements.
+
+config SECURITY_DARWIN_SANDBOX
+	bool "Darwin Seatbelt sandbox LSM"
+	default BINFMT_MACHO
+	depends on BINFMT_MACHO
+	select SECURITY
+	select SECURITY_PATH
+	select SECURITY_NETWORK if NET
+	select CRYPTO_LIB_UTILS
+	select CRYPTO_HMAC
+	select CRYPTO_SHA256
+	help
+	  Built-in Linux Security Module implementing the Darwin Seatbelt
+	  sandbox bytecode engine, HMAC extension tickets, and operation
+	  enforcement across VFS, IPC, network, Mach, and IOKit surfaces.
+
+config DRM_CLIENT_MACHO
+	bool "Enable Darwin ABI DRM KMS display client"
+	depends on BINFMT_MACHO && DRM=y && DRM_CLIENT_SELECTION=y
+	select DRM_CLIENT
+	select DRM_CLIENT_LIB
+	select DRM_CLIENT_SETUP
+	select DRM_KMS_HELPER
+	default y
+	help
+	  In-kernel DRM KMS client for Darwin ABI IOFramebuffer, AGDC, and
+	  Reims display presentation with hardware VBlank, atomic page-flips,
+	  multi-head mode switching, and hardware cursor planes.
+
+config DRM_CLIENT_DEFAULT
+	string
+	depends on DRM_CLIENT
+	default "macho" if DRM_CLIENT_MACHO
+
+config DARWIN_BAREMETAL_NO_POWEROFF
+	bool "Intercept poweroff and halt into machine restart for bare-metal safety"
+	depends on X86_64
+	default n
+	help
+	  Force all kernel poweroff and halt entry points (kernel_power_off,
+	  kernel_halt, machine_power_off, and machine_halt) to execute a
+	  warm machine restart instead of entering ACPI S5 or halting CPUs.
+	  Intended for unattended remote bare-metal targets without physical
+	  power button control.
+
+config DARWIN_REMOTE_PRIME_SELFTEST
+	bool "Local KVM preflight of IOSurface and i915 PRIME mmap ownership"
+	depends on DARWIN_BAREMETAL_NO_POWEROFF && BINFMT_MACHO && DRM_I915_SELFTEST && KVM_GUEST
+	default n
+	help
+	  Include the explicitly enabled KVM-only PRIME preflight entry in
+	  the remote-test profile. A normally booted system has no test
+	  entry and allocates no mock device or buffer.
+
+endmenu

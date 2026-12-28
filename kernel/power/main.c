@@ -802,6 +802,11 @@ static ssize_t state_store(struct kobject *kobj, struct kobj_attribute *attr,
 	suspend_state_t state;
 	int error;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_warn_ratelimited("baremetal-hw-guard: blocking /sys/power/state write\n");
+		return -EPERM;
+	}
+
 	error = pm_autosleep_lock();
 	if (error)
 		return error;

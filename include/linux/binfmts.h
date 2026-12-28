@@ -9,6 +9,7 @@
 
 struct filename;
 struct coredump_params;
+struct darwin_bprm;
 
 #define CORENAME_MAX_SIZE 128
 
@@ -36,6 +37,9 @@ struct linux_binprm {
 #endif
 	struct mm_struct *mm;
 	struct mm_struct *old_mm;	/* replaced address space, freed by setup_new_exec() */
+#ifdef CONFIG_BINFMT_MACHO
+	struct darwin_bprm *darwin;
+#endif
 	/* user_ns published to task->exec_state at execve, narrowed by would_dump(). */
 	struct user_namespace *user_ns;
 	unsigned long p; /* current top of mem */
@@ -159,7 +163,9 @@ static inline void insert_binfmt(struct linux_binfmt *fmt)
 extern void unregister_binfmt(struct linux_binfmt *);
 
 extern int __must_check remove_arg_zero(struct linux_binprm *);
-extern int begin_new_exec(struct linux_binprm * bprm);
+extern int begin_new_exec(struct linux_binprm *bprm);
+extern int begin_new_exec_checked(struct linux_binprm *bprm,
+				  int (*check)(struct linux_binprm *, void *), void *data);
 extern void setup_new_exec(struct linux_binprm * bprm);
 extern void finalize_exec(struct linux_binprm *bprm);
 extern void would_dump(struct linux_binprm *, struct file *);

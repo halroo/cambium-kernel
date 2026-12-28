@@ -218,9 +218,12 @@ static void init_multi_vma_prep(struct vma_prepare *vp,
  * 'Special' mappings in the sense of VDSO, VVAR etc. have !file but would in
  * any case not be candidates for merge nor be mergeable.
  */
-static bool needs_adjacent_anon_pgoff(const struct vma_merge_struct *vmg)
+static bool needs_adjacent_anon_pgoff(const struct vma_merge_struct *vmg,
+				     const struct vm_area_struct *other)
 {
-	return vmg->file && vma_flags_is_cow_mapping(&vmg->vma_flags);
+	/* Either side may retain private pages after losing VM_MAYWRITE. */
+	return vmg->file && (vma_flags_is_cow_mapping(&vmg->vma_flags) ||
+			     vmg->anon_vma || other->anon_vma);
 }
 
 /*
@@ -244,7 +247,7 @@ static bool can_vma_merge_before(struct vma_merge_struct *vmg)
 		return false;
 	if (vmg_end_pgoff(vmg) != vma_start_pgoff(vmg->next))
 		return false;
-	if (needs_adjacent_anon_pgoff(vmg) &&
+	if (needs_adjacent_anon_pgoff(vmg, vmg->next) &&
 	    vmg_end_anon_pgoff(vmg) != vma_start_anon_pgoff(vmg->next))
 		return false;
 	return true;
@@ -267,7 +270,7 @@ static bool can_vma_merge_after(struct vma_merge_struct *vmg)
 		return false;
 	if (vma_end_pgoff(vmg->prev) != vmg_start_pgoff(vmg))
 		return false;
-	if (needs_adjacent_anon_pgoff(vmg) &&
+	if (needs_adjacent_anon_pgoff(vmg, vmg->prev) &&
 	    vma_end_anon_pgoff(vmg->prev) != vmg_start_anon_pgoff(vmg))
 		return false;
 	return true;
@@ -1424,6 +1427,7 @@ static void vms_clean_up_area(struct vma_munmap_struct *vms,
 
 /*
  * vms_complete_munmap_vmas() - Finish the munmap() operation
+ * @mm: The address space whose mappings are being removed
  * @vms: The vma munmap struct
  * @mas_detach: The maple state of the detached vmas
  *
@@ -1431,13 +1435,12 @@ static void vms_clean_up_area(struct vma_munmap_struct *vms,
  * used for the munmap() and may downgrade the lock - if requested.  Everything
  * needed to be done once the vma maple tree is updated.
  */
-static void vms_complete_munmap_vmas(struct vma_munmap_struct *vms,
+static void vms_complete_munmap_vmas(struct mm_struct *mm,
+		struct vma_munmap_struct *vms,
 		struct ma_state *mas_detach)
 {
 	struct vm_area_struct *vma;
-	struct mm_struct *mm;
 
-	mm = current->mm;
 	mm->map_count -= vms->vma_count;
 	mm->locked_vm -= vms->locked_vm;
 	if (vms->unlock)
@@ -1527,6 +1530,10 @@ static int vms_gather_munmap_vmas(struct vma_munmap_struct *vms,
 			error = -EPERM;
 			goto start_split_failed;
 		}
+		if (vma_is_macho_permanent(vms->vma)) {
+			error = -EACCES;
+			goto start_split_failed;
+		}
 
 		error = __split_vma(vms->vmi, vms->vma, vms->start, 1);
 		if (error)
@@ -1545,6 +1552,10 @@ static int vms_gather_munmap_vmas(struct vma_munmap_struct *vms,
 
 		if (vma_is_sealed(next)) {
 			error = -EPERM;
+			goto modify_vma_failed;
+		}
+		if (vma_is_macho_permanent(next)) {
+			error = -EACCES;
 			goto modify_vma_failed;
 		}
 		/* Does it split the end? */
@@ -1705,7 +1716,7 @@ int do_vmi_align_munmap(struct vma_iterator *vmi, struct vm_area_struct *vma,
 		goto clear_tree_failed;
 
 	/* Point of no return */
-	vms_complete_munmap_vmas(&vms, &mas_detach);
+	vms_complete_munmap_vmas(mm, &vms, &mas_detach);
 	return 0;
 
 clear_tree_failed:
@@ -1945,7 +1956,7 @@ static void vma_link_file(struct vm_area_struct *vma, bool hold_rmap_lock)
 	}
 }
 
-static int vma_link(struct mm_struct *mm, struct vm_area_struct *vma)
+int vma_link(struct mm_struct *mm, struct vm_area_struct *vma)
 {
 	VMA_ITERATOR(vmi, mm, 0);
 
@@ -2503,6 +2514,7 @@ static bool accountable_mapping(struct mmap_state *map)
 /*
  * vms_abort_munmap_vmas() - Undo as much as possible from an aborted munmap()
  * operation.
+ * @mm: The address space whose mappings were detached
  * @vms: The vma unmap structure
  * @mas_detach: The maple state with the detached maple tree
  *
@@ -2511,7 +2523,8 @@ static bool accountable_mapping(struct mmap_state *map)
  * have been called), then a NULL is written over the vmas and the vmas are
  * removed (munmap() completed).
  */
-static void vms_abort_munmap_vmas(struct vma_munmap_struct *vms,
+static void vms_abort_munmap_vmas(struct mm_struct *mm,
+		struct vma_munmap_struct *vms,
 		struct ma_state *mas_detach)
 {
 	struct ma_state *mas = &vms->vmi->mas;
@@ -2530,7 +2543,7 @@ static void vms_abort_munmap_vmas(struct vma_munmap_struct *vms,
 	mas_set_range(mas, vms->start, vms->end - 1);
 	mas_store_gfp(mas, NULL, GFP_KERNEL|__GFP_NOFAIL);
 	/* Clean up the insertion of the unfortunate gap */
-	vms_complete_munmap_vmas(vms, mas_detach);
+	vms_complete_munmap_vmas(mm, vms, mas_detach);
 }
 
 static void update_ksm_flags(struct mmap_state *map)
@@ -2629,6 +2642,24 @@ static int __mmap_setup(struct mmap_state *map, struct vm_area_desc *desc,
 }
 
 
+static int mmap_keep_protection_ceiling(const struct mmap_state *map, vma_flags_t *flags)
+{
+#ifdef CONFIG_BINFMT_MACHO
+	vm_flags_t forbidden = ~map->vm_flags & (VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC);
+
+	if (forbidden) {
+		if (vma_flags_to_legacy(*flags) & (forbidden >> 4))
+			return -EACCES;
+		vma_flags_clear_mask(flags, legacy_to_vma_flags(forbidden));
+	}
+	if (vma_flags_test(&map->vma_flags, VMA_MACHO_RESILIENT_CODESIGN_BIT))
+		vma_flags_set(flags, VMA_MACHO_RESILIENT_CODESIGN_BIT);
+	if (vma_flags_test(&map->vma_flags, VMA_MACHO_UNIXLIB_BIT))
+		vma_flags_set(flags, VMA_MACHO_UNIXLIB_BIT);
+#endif
+	return 0;
+}
+
 static int __mmap_new_file_vma(struct mmap_state *map,
 			       struct vm_area_struct *vma)
 {
@@ -2643,6 +2674,11 @@ static int __mmap_new_file_vma(struct mmap_state *map,
 		return 0;
 
 	error = mmap_file(vma->vm_file, vma);
+	if (!error) {
+		error = mmap_keep_protection_ceiling(map, &vma->flags);
+		if (error)
+			vma_close(vma);
+	}
 	if (error) {
 		UNMAP_STATE(unmap, vmi, vma, vma->vm_start, vma->vm_end,
 			    map->prev, map->next);
@@ -2768,7 +2804,7 @@ static void __mmap_complete(struct mmap_state *map, struct vm_area_struct *vma)
 	perf_event_mmap(vma);
 
 	/* Unmap any existing mapping in the area. */
-	vms_complete_munmap_vmas(&map->vms, &map->mas_detach);
+	vms_complete_munmap_vmas(mm, &map->vms, &map->mas_detach);
 
 	vm_stat_account(mm, vma->vm_flags, map->pglen);
 	if (vma_test(vma, VMA_LOCKED_BIT)) {
@@ -2827,6 +2863,12 @@ static int call_mmap_prepare(struct mmap_state *map,
 	if (err)
 		return err;
 
+	err = mmap_keep_protection_ceiling(map, &desc->vma_flags);
+	if (err) {
+		if (desc->vm_file != map->file)
+			fput(desc->vm_file);
+		return err;
+	}
 	err = call_action_prepare(map, desc);
 	if (err)
 		return err;
@@ -2960,7 +3002,7 @@ abort_munmap:
 	 */
 	if (map.file_doesnt_need_get)
 		fput(map.file);
-	vms_abort_munmap_vmas(&map.vms, &map.mas_detach);
+	vms_abort_munmap_vmas(mm, &map.vms, &map.mas_detach);
 	return error;
 }
 

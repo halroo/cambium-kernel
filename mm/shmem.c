@@ -20,6 +20,7 @@
  * Copyright (c) 2004, 2008 Matt Mackall <mpm@selenic.com>
  */
 
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/vfs.h>
@@ -30,12 +31,14 @@
 #include <linux/fileattr.h>
 #include <linux/filelock.h>
 #include <linux/mm.h>
+#include <linux/darwin.h>
 #include <linux/random.h>
 #include <linux/sched/signal.h>
 #include <linux/export.h>
 #include <linux/shmem_fs.h>
 #include <linux/swap.h>
 #include <linux/uio.h>
+#include <linux/user_namespace.h>
 #include <linux/hugetlb.h>
 #include <linux/fs_parser.h>
 #include <linux/swapfile.h>
@@ -128,6 +131,7 @@ struct shmem_options {
 #if IS_ENABLED(CONFIG_UNICODE)
 	struct unicode_map *encoding;
 	bool strict_encoding;
+	bool root_casefold;
 #endif
 #define SHMEM_SEEN_BLOCKS 1
 #define SHMEM_SEEN_INODES 2
@@ -269,6 +273,9 @@ static void shmem_inode_unacct_blocks(struct inode *inode, long pages)
 static const struct super_operations shmem_ops;
 static const struct address_space_operations shmem_aops;
 static const struct file_operations shmem_file_operations;
+#ifdef CONFIG_BINFMT_MACHO
+static const struct file_operations shmem_darwin_file_operations;
+#endif
 static const struct inode_operations shmem_inode_operations;
 static const struct inode_operations shmem_dir_inode_operations;
 static const struct inode_operations shmem_special_inode_operations;
@@ -278,7 +285,13 @@ static struct file_system_type shmem_fs_type;
 
 bool shmem_file(struct file *file)
 {
-	return file && file_inode(file)->i_fop == &shmem_file_operations;
+	if (!file)
+		return false;
+#ifdef CONFIG_BINFMT_MACHO
+	if (file_inode(file)->i_fop == &shmem_darwin_file_operations)
+		return true;
+#endif
+	return file_inode(file)->i_fop == &shmem_file_operations;
 }
 
 bool shmem_mapping(const struct address_space *mapping)
@@ -1354,9 +1367,69 @@ static int shmem_setattr(struct mnt_idmap *idmap,
 	bool update_mtime = false;
 	bool update_ctime = true;
 
+#ifdef CONFIG_BINFMT_MACHO
+	/* Only an ftruncate that reserved this object's allocation may resize it. */
+	if ((inode->i_sb->s_iflags & SB_I_DARWIN_SHM) && (attr->ia_valid & ATTR_SIZE) &&
+	    (!(attr->ia_valid & ATTR_FILE) ||
+	     shmem_darwin_state(inode) != SHMEM_DARWIN_ALLOCATING))
+		return -EINVAL;
+#endif
 	error = setattr_prepare(idmap, dentry, attr);
 	if (error)
 		return error;
+
+#ifdef CONFIG_BINFMT_MACHO
+	if (attr->ia_valid & ATTR_MACHO_FLAGS) {
+		bool nounlink = attr->ia_macho_flags & DARWIN_SF_NOUNLINK;
+		bool persistent_bsd = IS_ENABLED(CONFIG_TMPFS_XATTR) &&
+				      (inode->i_sb->s_iflags & SB_I_MACHO_BSD_FLAGS);
+
+		if (persistent_bsd) {
+			const u32 supported = DARWIN_UF_NODUMP | DARWIN_UF_IMMUTABLE |
+					      DARWIN_UF_APPEND | DARWIN_UF_OPAQUE |
+					      DARWIN_UF_COMPRESSED | DARWIN_UF_TRACKED |
+					      DARWIN_UF_DATAVAULT | DARWIN_UF_HIDDEN |
+					      DARWIN_SF_ARCHIVED | DARWIN_SF_IMMUTABLE |
+					      DARWIN_SF_APPEND | DARWIN_SF_RESTRICTED |
+					      DARWIN_SF_NOUNLINK;
+			__le32 old_le = 0;
+			u32 old = 0;
+
+			if (!(S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode) ||
+			      S_ISLNK(inode->i_mode)) ||
+			    (info->fsflags & FS_NODUMP_FL))
+				return -EOPNOTSUPP;
+#ifdef CONFIG_TMPFS_XATTR
+			if (simple_xattr_get(&SHMEM_SB(inode->i_sb)->xa_cache,
+					     &info->xattrs,
+					     XATTR_TRUSTED_PREFIX MACHO_BSD_FLAGS_XATTR_NAME,
+					     &old_le, sizeof(old_le)) == sizeof(old_le))
+				old = le32_to_cpu(old_le);
+#endif
+			if ((old ^ attr->ia_macho_flags) & ~supported)
+				return -EOPNOTSUPP;
+			if (((((old ^ attr->ia_macho_flags) & DARWIN_SF_SETTABLE_MASK) ||
+			      nounlink != IS_MACHO_NOUNLINK(inode)) ||
+			     ((old & (DARWIN_SF_IMMUTABLE | DARWIN_SF_APPEND)) &&
+			      old != attr->ia_macho_flags)) &&
+			    !capable(CAP_LINUX_IMMUTABLE))
+				return -EPERM;
+		} else {
+			/*
+			 * chflags replaces the whole BSD flag word. Do not drop an
+			 * existing Linux flag visible to Darwin. SF_NOUNLINK is enforced;
+			 * UF_DATAVAULT is recorded without enforcing storage-class policy.
+			 */
+			if (attr->ia_macho_flags & ~(DARWIN_UF_HIDDEN | DARWIN_SF_NOUNLINK |
+						     DARWIN_UF_DATAVAULT) ||
+			    info->fsflags & FS_NODUMP_FL)
+				return -EOPNOTSUPP;
+			if (nounlink != IS_MACHO_NOUNLINK(inode) &&
+			    !capable(CAP_LINUX_IMMUTABLE))
+				return -EPERM;
+		}
+	}
+#endif
 
 	if (attr->ia_valid & ATTR_MODE) {
 		error = memfd_check_seals_mode(info->seals, inode->i_mode,
@@ -1417,9 +1490,42 @@ static int shmem_setattr(struct mnt_idmap *idmap,
 	}
 
 	setattr_copy(idmap, inode, attr);
-	if (attr->ia_valid & ATTR_MODE)
+	if (attr->ia_valid & ATTR_BTIME)
+		info->i_crtime = attr->ia_btime;
+	/* Symlinks have no access ACL, but Darwin preserves the mode bits. */
+	if ((attr->ia_valid & ATTR_MODE) && !S_ISLNK(inode->i_mode))
 		error = posix_acl_chmod(idmap, dentry, inode->i_mode);
 	if (!error && update_ctime) {
+#ifdef CONFIG_BINFMT_MACHO
+		if (attr->ia_valid & ATTR_MACHO_FLAGS) {
+			bool nounlink = attr->ia_macho_flags & DARWIN_SF_NOUNLINK;
+
+#ifdef CONFIG_TMPFS_XATTR
+			if (inode->i_sb->s_iflags & SB_I_MACHO_BSD_FLAGS) {
+				__le32 stored = cpu_to_le32(attr->ia_macho_flags);
+
+				(void)shmem_setxattr(
+					inode,
+					XATTR_TRUSTED_PREFIX MACHO_BSD_FLAGS_XATTR_NAME,
+					attr->ia_macho_flags ? (const void *)&stored : NULL,
+					attr->ia_macho_flags ? sizeof(stored) : 0,
+					0);
+			}
+#endif
+			inode_set_flags(inode,
+					(attr->ia_macho_flags & DARWIN_UF_HIDDEN ?
+					 S_MACHO_HIDDEN : 0) |
+					(attr->ia_macho_flags & DARWIN_UF_DATAVAULT ?
+					 S_MACHO_DATAVAULT : 0),
+					S_MACHO_HIDDEN | S_MACHO_DATAVAULT);
+
+			if (nounlink != IS_MACHO_NOUNLINK(inode)) {
+				guard(darwin_sb_nounlink)(inode->i_sb);
+				inode_set_flags(inode, nounlink ? S_MACHO_NOUNLINK : 0,
+						S_MACHO_NOUNLINK);
+			}
+		}
+#endif
 		inode_set_ctime_current(inode);
 		if (update_mtime)
 			inode_set_mtime_to_ts(inode, inode_get_ctime(inode));
@@ -2811,7 +2917,7 @@ unsigned long shmem_get_unmapped_area(struct file *file,
 		int order = 0;
 
 		if (file) {
-			VM_BUG_ON(file->f_op != &shmem_file_operations);
+			VM_BUG_ON(!shmem_file(file));
 			sb = file_inode(file)->i_sb;
 		} else {
 			/*
@@ -3086,6 +3192,9 @@ static struct inode *__shmem_get_inode(struct mnt_idmap *idmap,
 	info->flags = vma_flags_test(&flags, VMA_NORESERVE_BIT)
 		? SHMEM_F_NORESERVE : 0;
 	info->i_crtime = inode_get_mtime(inode);
+#ifdef CONFIG_BINFMT_MACHO
+	info->darwin_shm_state = SHMEM_DARWIN_UNALLOCATED;
+#endif
 	info->fsflags = (dir == NULL) ? 0 :
 		SHMEM_I(dir)->fsflags & SHMEM_FL_INHERITED;
 	if (info->fsflags)
@@ -3106,6 +3215,10 @@ static struct inode *__shmem_get_inode(struct mnt_idmap *idmap,
 		inode->i_mapping->a_ops = &shmem_aops;
 		inode->i_op = &shmem_inode_operations;
 		inode->i_fop = &shmem_file_operations;
+#ifdef CONFIG_BINFMT_MACHO
+		if (sb->s_iflags & SB_I_DARWIN_SHM)
+			inode->i_fop = &shmem_darwin_file_operations;
+#endif
 		mpol_shared_policy_init(&info->policy,
 					 shmem_get_sbmpol(sbinfo));
 		break;
@@ -4030,6 +4143,18 @@ static int shmem_rename2(struct mnt_idmap *idmap,
 	bool had_offset = false;
 	int error;
 
+#ifdef CONFIG_BINFMT_MACHO
+	/*
+	 * Same-parent rename need not lock the source subdirectory.
+	 * Serialize the filesystem rename with protected flag changes.
+	 */
+	struct inode *target = d_inode(new_dentry);
+	guard(darwin_sb_nounlink)(old_dir->i_sb);
+	if ((IS_MACHO_NOUNLINK(inode) || (target && IS_MACHO_NOUNLINK(target))) &&
+	    !darwin_sip_installer_exempt())
+		return -EPERM;
+#endif
+
 	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
 		return -EINVAL;
 
@@ -4292,18 +4417,13 @@ static int shmem_xattr_handler_get(const struct xattr_handler *handler,
 	return simple_xattr_get(&sbinfo->xa_cache, &info->xattrs, name, buffer, size);
 }
 
-static int shmem_xattr_handler_set(const struct xattr_handler *handler,
-				   struct mnt_idmap *idmap,
-				   struct dentry *unused, struct inode *inode,
-				   const char *name, const void *value,
-				   size_t size, int flags)
+int shmem_setxattr(struct inode *inode, const char *name,
+		   const void *value, size_t size, int flags)
 {
 	struct shmem_inode_info *info = SHMEM_I(inode);
 	struct shmem_sb_info *sbinfo = SHMEM_SB(inode->i_sb);
 	struct simple_xattr *old_xattr;
 	size_t ispace = 0;
-
-	name = xattr_full_name(handler, name);
 
 	if (value && sbinfo->max_inodes) {
 		ispace = simple_xattr_space(name, size);
@@ -4334,6 +4454,16 @@ static int shmem_xattr_handler_set(const struct xattr_handler *handler,
 		raw_spin_unlock(&sbinfo->stat_lock);
 	}
 	return PTR_ERR(old_xattr);
+}
+
+static int shmem_xattr_handler_set(const struct xattr_handler *handler,
+				   struct mnt_idmap *idmap,
+				   struct dentry *unused, struct inode *inode,
+				   const char *name, const void *value,
+				   size_t size, int flags)
+{
+	return shmem_setxattr(inode, xattr_full_name(handler, name),
+			      value, size, flags);
 }
 
 static const struct xattr_handler shmem_security_xattr_handler = {
@@ -4488,6 +4618,7 @@ enum shmem_param {
 	Opt_grpquota_inode_hardlimit,
 	Opt_casefold_version,
 	Opt_casefold,
+	Opt_root_casefold,
 	Opt_strict_encoding,
 };
 
@@ -4522,6 +4653,7 @@ const struct fs_parameter_spec shmem_fs_parameters[] = {
 #endif
 	fsparam_string("casefold",	Opt_casefold_version),
 	fsparam_flag  ("casefold",	Opt_casefold),
+	fsparam_flag  ("root_casefold",	Opt_root_casefold),
 	fsparam_flag  ("strict_encoding", Opt_strict_encoding),
 	{}
 };
@@ -4732,6 +4864,15 @@ static int shmem_parse_one(struct fs_context *fc, struct fs_parameter *param)
 		return shmem_parse_opt_casefold(fc, param, false);
 	case Opt_casefold:
 		return shmem_parse_opt_casefold(fc, param, true);
+	case Opt_root_casefold:
+#if IS_ENABLED(CONFIG_UNICODE) && defined(CONFIG_TMPFS_XATTR)
+		if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE)
+			return -EINVAL;
+		ctx->root_casefold = true;
+		return 0;
+#else
+		return -EOPNOTSUPP;
+#endif
 	case Opt_strict_encoding:
 #if IS_ENABLED(CONFIG_UNICODE)
 		ctx->strict_encoding = true;
@@ -5015,12 +5156,14 @@ static int shmem_fill_super(struct super_block *sb, struct fs_context *fc)
 	} else {
 		sb->s_flags |= SB_NOUSER;
 	}
-	sb->s_export_op = &shmem_export_ops;
+	/* Private Darwin shm exposes object descriptors, not file handles. */
+	if (!(fc->s_iflags & SB_I_DARWIN_SHM))
+		sb->s_export_op = &shmem_export_ops;
 	sb->s_flags |= SB_NOSEC;
 
 #if IS_ENABLED(CONFIG_UNICODE)
-	if (!ctx->encoding && ctx->strict_encoding) {
-		pr_err("tmpfs: strict_encoding option without encoding is forbidden\n");
+	if (!ctx->encoding && (ctx->strict_encoding || ctx->root_casefold)) {
+		pr_err("tmpfs: requested directory encoding options require casefold\n");
 		error = -EINVAL;
 		goto failed;
 	}
@@ -5069,6 +5212,7 @@ static int shmem_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_blocksize = PAGE_SIZE;
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	sb->s_magic = TMPFS_MAGIC;
+	sb->s_iflags |= SB_I_SETTABLE_BTIME;
 	sb->s_op = &shmem_ops;
 	sb->s_time_gran = 1;
 #ifdef CONFIG_TMPFS_XATTR
@@ -5105,6 +5249,12 @@ static int shmem_fill_super(struct super_block *sb, struct fs_context *fc)
 	}
 	inode->i_uid = sbinfo->uid;
 	inode->i_gid = sbinfo->gid;
+#if IS_ENABLED(CONFIG_UNICODE) && defined(CONFIG_TMPFS_XATTR)
+	if (ctx->root_casefold) {
+		SHMEM_I(inode)->fsflags |= FS_CASEFOLD_FL;
+		shmem_set_inode_flags(inode, SHMEM_I(inode)->fsflags, NULL);
+	}
+#endif
 	sb->s_root = d_make_root(inode);
 	if (!sb->s_root)
 		goto failed;
@@ -5222,6 +5372,28 @@ static const struct file_operations shmem_file_operations = {
 #endif
 };
 
+#ifdef CONFIG_BINFMT_MACHO
+static ssize_t shmem_darwin_read(struct file *file, char __user *buf, size_t size, loff_t *pos)
+{
+	return -ENXIO;
+}
+
+static ssize_t shmem_darwin_write(struct file *file, const char __user *buf,
+				  size_t size, loff_t *pos)
+{
+	return -ENXIO;
+}
+
+/* XNU POSIX shm descriptors can map the object but provide no file data I/O. */
+static const struct file_operations shmem_darwin_file_operations = {
+	.mmap_prepare	= shmem_mmap_prepare,
+	.open		= nonseekable_open,
+	.get_unmapped_area = shmem_get_unmapped_area,
+	.read		= shmem_darwin_read,
+	.write		= shmem_darwin_write,
+};
+#endif
+
 #ifdef CONFIG_TMPFS_POSIX_ACL
 static int shmem_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 		struct posix_acl *acl, int type)
@@ -5245,7 +5417,24 @@ static int shmem_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 #define shmem_set_acl simple_set_acl
 #endif
 
+#ifdef CONFIG_BINFMT_MACHO
+static int shmem_set_darwin_acl(struct inode *inode, u32 rights)
+{
+	int err;
+
+	lockdep_assert_held_write(&inode->i_rwsem);
+	err = darwin_inode_set_acl_deny(inode, rights);
+	if (err)
+		return err;
+	inode_set_ctime_current(inode);
+	return 0;
+}
+#endif
+
 static const struct inode_operations shmem_inode_operations = {
+#ifdef CONFIG_BINFMT_MACHO
+	.set_darwin_acl = shmem_set_darwin_acl,
+#endif
 	.getattr	= shmem_getattr,
 	.setattr	= shmem_setattr,
 #ifdef CONFIG_TMPFS_XATTR
@@ -5372,6 +5561,48 @@ static struct file_system_type shmem_fs_type = {
 	.fs_flags	= FS_USERNS_MOUNT | FS_ALLOW_IDMAP | FS_MGTIME,
 };
 
+#if defined(CONFIG_TMPFS) && defined(CONFIG_BINFMT_MACHO)
+struct vfsmount *shmem_darwin_mount(struct user_namespace *user_ns)
+{
+	struct shmem_options *ctx;
+	struct fs_context *fc;
+	struct vfsmount *mnt;
+	kuid_t uid = make_kuid(user_ns, 0);
+	kgid_t gid = make_kgid(user_ns, 0);
+
+	if (!uid_valid(uid) || !gid_valid(gid))
+		return ERR_PTR(-EINVAL);
+	fc = fs_context_for_mount(&shmem_fs_type, SB_KERNMOUNT);
+	if (IS_ERR(fc))
+		return ERR_CAST(fc);
+	put_user_ns(fc->user_ns);
+	fc->user_ns = get_user_ns(user_ns);
+	fc->s_iflags |= SB_I_DARWIN_SHM | SB_I_NODEV | SB_I_NOEXEC | SB_I_NOIDMAP;
+	ctx = fc->fs_private;
+	ctx->uid = uid;
+	ctx->gid = gid;
+	/* Keep ordinary tmpfs limits on this private, user-populated instance. */
+	ctx->blocks = shmem_default_max_blocks();
+	ctx->inodes = shmem_default_max_inodes();
+	ctx->full_inums = IS_ENABLED(CONFIG_TMPFS_INODE64);
+	mnt = fc_mount(fc);
+	put_fs_context(fc);
+	if (!IS_ERR(mnt))
+		mnt->mnt_flags |= MNT_NODEV | MNT_NOSUID | MNT_NOEXEC;
+	return mnt;
+}
+
+/* Recovery manages tmpfs mounts separately from the POSIX shm namespace. */
+static struct file_system_type darwin_shm_fs_type = {
+	.owner		= THIS_MODULE,
+	.name		= "darwinshm",
+	.init_fs_context = shmem_init_fs_context,
+	.parameters	= shmem_fs_parameters,
+	.kill_sb	= kill_anon_super,
+	.fs_flags	= FS_USERNS_MOUNT | FS_ALLOW_IDMAP | FS_MGTIME,
+};
+#endif
+
 #if defined(CONFIG_SYSFS) && defined(CONFIG_TMPFS)
 
 #define __INIT_KOBJ_ATTR(_name, _mode, _show, _store)			\
@@ -5475,6 +5706,11 @@ void __init shmem_init(void)
 	 */
 	if (!shmem_orders_configured)
 		huge_shmem_orders_inherit = BIT(HPAGE_PMD_ORDER);
+#endif
+#if defined(CONFIG_TMPFS) && defined(CONFIG_BINFMT_MACHO)
+	error = register_filesystem(&darwin_shm_fs_type);
+	if (error)
+		pr_err("Could not register darwinshm: %d\n", error);
 #endif
 	return;
 

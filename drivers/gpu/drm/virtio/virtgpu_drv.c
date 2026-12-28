@@ -123,11 +123,12 @@ err_free:
  * Release pending virtqueue waits so the drm_dev_enter/exit() critical
  * sections complete before drm_dev_unplug() blocks on synchronize_srcu().
  */
-static void virtio_gpu_release_vqs(struct drm_device *dev)
+void virtio_gpu_release_vqs(struct drm_device *dev)
 {
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
-	vgdev->vqs_released = true;
+	WRITE_ONCE(vgdev->vqs_released, true);
+	wake_up_all(&vgdev->resp_wq);
 	wake_up_all(&vgdev->ctrlq.ack_queue);
 	wake_up_all(&vgdev->cursorq.ack_queue);
 }
@@ -185,12 +186,25 @@ static unsigned int features[] = {
 };
 
 #ifdef CONFIG_PM_SLEEP
-static void virtgpu_hibernation_restore(struct virtio_gpu_device *vgdev)
+/* Completion can drop the final GEM reference and submit RESOURCE_UNREF. */
+static int virtgpu_drain_ctrlq(struct virtio_gpu_device *vgdev)
 {
-	if (vgdev->hibernated) {
-		vgdev->hibernated = false;
-		virtio_gpu_object_restore_all(vgdev);
-	}
+	struct virtio_gpu_queue *q = &vgdev->ctrlq;
+	u32 seqno;
+	int ret;
+
+	do {
+		seqno = READ_ONCE(q->seqno);
+		virtio_gpu_notify(vgdev);
+		ret = virtio_gpu_wait_queue(q, virtqueue_get_vring_size(q->vq));
+		if (ret)
+			return ret;
+
+		flush_work(&q->dequeue_work);
+		flush_work(&vgdev->obj_free_work);
+	} while (seqno != READ_ONCE(q->seqno));
+
+	return 0;
 }
 
 static int virtgpu_freeze(struct virtio_device *vdev)
@@ -205,34 +219,34 @@ static int virtgpu_freeze(struct virtio_device *vdev)
 		return error;
 	}
 
-	if (vgdev->hibernated)
-		virtio_gpu_object_unref_all(vgdev);
-
-	flush_work(&vgdev->obj_free_work);
-	flush_work(&vgdev->ctrlq.dequeue_work);
-	flush_work(&vgdev->cursorq.dequeue_work);
 	flush_work(&vgdev->config_changed_work);
-
-	error = virtio_gpu_wait_queue(&vgdev->ctrlq, vgdev->ctrlq.vq->num_max);
+	error = virtgpu_drain_ctrlq(vgdev);
 	if (error) {
 		DRM_ERROR("ctrlq wait failed: %d\n", error);
 		goto err_resume;
 	}
 
-	error = virtio_gpu_wait_queue(&vgdev->cursorq, vgdev->cursorq.vq->num_max);
+	error = virtio_gpu_wait_queue(&vgdev->cursorq,
+				      virtqueue_get_vring_size(vgdev->cursorq.vq));
 	if (error) {
 		DRM_ERROR("cursorq wait failed: %d\n", error);
 		goto err_resume;
 	}
 
+	flush_work(&vgdev->cursorq.dequeue_work);
+
+	/* The host resources are still intact if suspend is aborted here. */
+	error = virtio_gpu_objects_prepare_reset(vgdev);
+	if (error)
+		goto err_resume;
+
 	virtio_reset_device(vdev);
+	virtio_gpu_reset_cleanup(vgdev, false);
 	vdev->config->del_vqs(vdev);
 
 	return 0;
 
 err_resume:
-	virtgpu_hibernation_restore(vgdev);
-
 	drm_mode_config_helper_resume(dev);
 
 	return error;
@@ -252,7 +266,13 @@ static int virtgpu_restore(struct virtio_device *vdev)
 
 	virtio_device_ready(vdev);
 
-	virtgpu_hibernation_restore(vgdev);
+	/*
+	 * Both system sleep and hibernation can reset the device. Rebuild
+	 * guest-backed resources before KMS resubmits any scanout handles.
+	 */
+	error = virtio_gpu_object_restore_all(vgdev);
+	if (error)
+		return error;
 
 	error = drm_mode_config_helper_resume(dev);
 	if (error) {

@@ -26,6 +26,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/seccomp.h>
 #include <linux/slab.h>
+#include <linux/darwin.h>
 #include <linux/syscalls.h>
 #include <linux/sysctl.h>
 
@@ -1735,7 +1736,9 @@ static long seccomp_notify_addfd(struct seccomp_filter *filter,
 	if (addfd.newfd && !(addfd.flags & SECCOMP_ADDFD_FLAG_SETFD))
 		return -EINVAL;
 
-	kaddfd.file = fget(addfd.srcfd);
+	kaddfd.file = fget_darwin_dup(addfd.srcfd);
+	if (IS_ERR(kaddfd.file))
+		return PTR_ERR(kaddfd.file);
 	if (!kaddfd.file)
 		return -EBADF;
 

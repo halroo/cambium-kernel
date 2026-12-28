@@ -11,6 +11,7 @@
 
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
+#include <linux/darwin.h>
 #include <linux/user_namespace.h>
 #include <linux/syscalls.h>
 #include <linux/cred.h>
@@ -149,6 +150,7 @@ static void delayed_free_pidns(struct rcu_head *p)
 
 static void destroy_pid_namespace(struct pid_namespace *ns)
 {
+	darwin_pid_ns_free(ns);
 	ns_tree_remove(ns);
 	unregister_pidns_sysctls(ns);
 

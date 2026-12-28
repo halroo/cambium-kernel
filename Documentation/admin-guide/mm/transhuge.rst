@@ -150,6 +150,15 @@ hugepage sizes have enabled="never". If enabling multiple hugepage
 sizes, the kernel will select the most appropriate enabled size for a
 given allocation.
 
+The optional ``/sys/kernel/mm/transparent_hugepage/anon_fault_min_rss_kb``
+setting delays automatic allocation of private anonymous PMDs until
+the address space has at least this much anonymous resident memory.
+The value is in KiB, aligned to the base page size. Zero, the default,
+disables the threshold. The fault path uses an approximate RSS count.
+Below the threshold a fault can still use smaller enabled page sizes.
+Huge zero pages, explicit MADV_HUGEPAGE advice and background collapse
+are unaffected.
+
 It's also possible to limit defrag efforts in the VM to generate
 anonymous hugepages in case they're not immediately free to madvise
 regions or to never try to defrag memory and simply fallback to regular

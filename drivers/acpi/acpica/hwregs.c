@@ -459,6 +459,14 @@ acpi_status acpi_hw_write_pm1_control(u32 pm1a_control, u32 pm1b_control)
 
 	ACPI_FUNCTION_TRACE(hw_write_pm1_control);
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) &&
+	    ((pm1a_control | pm1b_control) & ACPI_BITMASK_SLEEP_ENABLE)) {
+		ACPI_WARNING((AE_INFO,
+			      "baremetal-hw-guard: blocked PM1_CNT SLP_EN write (a=0x%x b=0x%x)",
+			      pm1a_control, pm1b_control));
+		return_ACPI_STATUS(AE_SUPPORT);
+	}
+
 	status =
 	    acpi_hw_write(pm1a_control, &acpi_gbl_FADT.xpm1a_control_block);
 	if (ACPI_FAILURE(status)) {
@@ -623,6 +631,14 @@ acpi_status acpi_hw_register_write(u32 register_id, u32 value)
 		break;
 
 	case ACPI_REGISTER_PM1_CONTROL:	/* PM1 A/B: 16-bit access each */
+		if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF) &&
+		    (value & ACPI_BITMASK_SLEEP_ENABLE)) {
+			ACPI_WARNING((AE_INFO,
+				      "baremetal-hw-guard: blocked PM1_CONTROL register SLP_EN (0x%x)",
+				      value));
+			status = AE_SUPPORT;
+			goto exit;
+		}
 		/*
 		 * Perform a read first to preserve certain bits (per ACPI spec)
 		 * Note: This includes SCI_EN, we never want to change this bit

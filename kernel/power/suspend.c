@@ -637,6 +637,12 @@ int pm_suspend(suspend_state_t state)
 {
 	int error;
 
+	if (IS_ENABLED(CONFIG_DARWIN_BAREMETAL_NO_POWEROFF)) {
+		pr_warn_ratelimited("baremetal-hw-guard: blocking pm_suspend(%d)\n",
+				    (int)state);
+		return -EPERM;
+	}
+
 	if (state <= PM_SUSPEND_ON || state >= PM_SUSPEND_MAX)
 		return -EINVAL;
 

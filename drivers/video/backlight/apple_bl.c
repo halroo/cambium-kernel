@@ -83,7 +83,7 @@ static const struct hw_data intel_chipset_data = {
 	.iostart = 0xb2,
 	.iolen = 2,
 	.backlight_ops	= {
-		.options	= BL_CORE_SUSPENDRESUME,
+		.options	= BL_CORE_SUSPENDRESUME | BL_CORE_SYSTEM_PANEL,
 		.get_brightness	= intel_chipset_get_intensity,
 		.update_status	= intel_chipset_send_intensity,
 	},
@@ -128,7 +128,7 @@ static const struct hw_data nvidia_chipset_data = {
 	.iostart = 0x52e,
 	.iolen = 2,
 	.backlight_ops		= {
-		.options	= BL_CORE_SUSPENDRESUME,
+		.options	= BL_CORE_SUSPENDRESUME | BL_CORE_SYSTEM_PANEL,
 		.get_brightness	= nvidia_chipset_get_intensity,
 		.update_status	= nvidia_chipset_send_intensity
 	},

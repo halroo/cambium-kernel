@@ -35,6 +35,7 @@
 #include <linux/fb.h>
 #include <linux/fs.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/pci.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
@@ -155,6 +156,7 @@ struct vgasr_priv {
 	struct list_head clients;
 
 	const struct vga_switcheroo_handler *handler;
+	int (*read_panel_owner)(void);
 	enum vga_switcheroo_handler_flags_t handler_flags;
 	struct mutex mux_hw_lock;
 	int old_ddc_owner;
@@ -173,6 +175,99 @@ static struct vgasr_priv vgasr_priv = {
 	.clients = LIST_HEAD_INIT(vgasr_priv.clients),
 	.mux_hw_lock = __MUTEX_INITIALIZER(vgasr_priv.mux_hw_lock),
 };
+
+/*
+ * Do not take vgasr_mutex in a DRM hotplug callback. GPU reprobe can run
+ * synchronously with that mutex held. The two pointers are identity tokens
+ * only and are cleared before either registered client can be released.
+ */
+static DEFINE_SPINLOCK(panel_route_lock);
+static struct pci_dev *panel_gpus[VGA_SWITCHEROO_MAX_CLIENTS];
+static int panel_owner_id = -ENODATA;
+static ATOMIC_NOTIFIER_HEAD(panel_notifiers);
+
+static void publish_panel_route(struct pci_dev *igd, struct pci_dev *dis, int owner_id,
+				bool power_changed)
+{
+	scoped_guard(spinlock_irqsave, &panel_route_lock) {
+		if (!power_changed && panel_gpus[VGA_SWITCHEROO_IGD] == igd &&
+		    panel_gpus[VGA_SWITCHEROO_DIS] == dis && panel_owner_id == owner_id)
+			return;
+		panel_gpus[VGA_SWITCHEROO_IGD] = igd;
+		panel_gpus[VGA_SWITCHEROO_DIS] = dis;
+		panel_owner_id = owner_id;
+	}
+	atomic_notifier_call_chain(&panel_notifiers, 0, NULL);
+}
+
+/* Return 1 for the GPU routed to the panel, 0 for its peer, -ENODATA
+ * for a mux with failed hardware readback, or -ENODEV for an unrelated GPU.
+ */
+int vga_switcheroo_panel_route(struct pci_dev *pdev)
+{
+	guard(spinlock_irqsave)(&panel_route_lock);
+	if (!pdev || (pdev != panel_gpus[VGA_SWITCHEROO_IGD] &&
+		      pdev != panel_gpus[VGA_SWITCHEROO_DIS]))
+		return -ENODEV;
+	return panel_owner_id < 0 ? -ENODATA : pdev == panel_gpus[panel_owner_id];
+}
+EXPORT_SYMBOL_GPL(vga_switcheroo_panel_route);
+
+void vga_switcheroo_register_panel_notifier(struct notifier_block *nb)
+{
+	atomic_notifier_chain_register(&panel_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(vga_switcheroo_register_panel_notifier);
+
+void vga_switcheroo_unregister_panel_notifier(struct notifier_block *nb)
+{
+	atomic_notifier_chain_unregister(&panel_notifiers, nb);
+}
+EXPORT_SYMBOL_GPL(vga_switcheroo_unregister_panel_notifier);
+
+static int refresh_panel_route_locked(bool power_changed)
+{
+	struct vga_switcheroo_client *client;
+	struct pci_dev *gpus[VGA_SWITCHEROO_MAX_CLIENTS] = {};
+	int id;
+
+	lockdep_assert_held(&vgasr_mutex);
+	if (!vgasr_priv.read_panel_owner || !vgasr_priv.active) {
+		publish_panel_route(NULL, NULL, -ENODATA, false);
+		return -ENODEV;
+	}
+	list_for_each_entry(client, &vgasr_priv.clients, list) {
+		if (client->id == VGA_SWITCHEROO_IGD || client->id == VGA_SWITCHEROO_DIS)
+			gpus[client->id] = client->pdev;
+	}
+	scoped_guard(mutex, &vgasr_priv.mux_hw_lock)
+		id = vgasr_priv.read_panel_owner();
+	if (id != VGA_SWITCHEROO_IGD && id != VGA_SWITCHEROO_DIS)
+		id = -ENODATA;
+	publish_panel_route(gpus[VGA_SWITCHEROO_IGD], gpus[VGA_SWITCHEROO_DIS], id, power_changed);
+	return id;
+}
+
+static int switch_panel_route_locked(enum vga_switcheroo_client_id target)
+{
+	int ret, owner;
+
+	lockdep_assert_held(&vgasr_mutex);
+	scoped_guard(mutex, &vgasr_priv.mux_hw_lock)
+		ret = vgasr_priv.handler->switchto(target);
+	/* Reconcile the hardware route after failed or partial writes, too. */
+	owner = refresh_panel_route_locked(false);
+	if (!ret && vgasr_priv.read_panel_owner && vgasr_priv.active && owner != target)
+		ret = -EIO;
+	return ret;
+}
+
+void vga_switcheroo_refresh_panel_route(void)
+{
+	guard(mutex)(&vgasr_mutex);
+	refresh_panel_route_locked(true);
+}
+EXPORT_SYMBOL_GPL(vga_switcheroo_refresh_panel_route);
 
 static bool vga_switcheroo_ready(void)
 {
@@ -218,21 +313,23 @@ static void vga_switcheroo_enable(void)
 
 	vga_switcheroo_debugfs_init(&vgasr_priv);
 	vgasr_priv.active = true;
+	refresh_panel_route_locked(false);
 }
 
 /**
- * vga_switcheroo_register_handler() - register handler
+ * vga_switcheroo_register_panel_mux() - register a handler with hardware panel-route readback
  * @handler: handler callbacks
  * @handler_flags: handler flags
+ * @read_owner: optional callback returning the physically routed GPU id or a negative error
  *
  * Register handler. Enable vga_switcheroo if two vga clients have already
  * registered.
  *
  * Return: 0 on success, -EINVAL if a handler was already registered.
  */
-int vga_switcheroo_register_handler(
+int vga_switcheroo_register_panel_mux(
 			  const struct vga_switcheroo_handler *handler,
-			  enum vga_switcheroo_handler_flags_t handler_flags)
+			  enum vga_switcheroo_handler_flags_t handler_flags, int (*read_owner)(void))
 {
 	mutex_lock(&vgasr_mutex);
 	if (vgasr_priv.handler) {
@@ -241,6 +338,7 @@ int vga_switcheroo_register_handler(
 	}
 
 	vgasr_priv.handler = handler;
+	vgasr_priv.read_panel_owner = read_owner;
 	vgasr_priv.handler_flags = handler_flags;
 	if (vga_switcheroo_ready()) {
 		pr_info("enabled\n");
@@ -248,6 +346,13 @@ int vga_switcheroo_register_handler(
 	}
 	mutex_unlock(&vgasr_mutex);
 	return 0;
+}
+EXPORT_SYMBOL_GPL(vga_switcheroo_register_panel_mux);
+
+int vga_switcheroo_register_handler(const struct vga_switcheroo_handler *handler,
+				  enum vga_switcheroo_handler_flags_t handler_flags)
+{
+	return vga_switcheroo_register_panel_mux(handler, handler_flags, NULL);
 }
 EXPORT_SYMBOL(vga_switcheroo_register_handler);
 
@@ -262,6 +367,8 @@ void vga_switcheroo_unregister_handler(void)
 	mutex_lock(&vgasr_priv.mux_hw_lock);
 	vgasr_priv.handler_flags = 0;
 	vgasr_priv.handler = NULL;
+	vgasr_priv.read_panel_owner = NULL;
+	publish_panel_route(NULL, NULL, -ENODATA, false);
 	if (vgasr_priv.active) {
 		pr_info("disabled\n");
 		vga_switcheroo_debugfs_fini(&vgasr_priv);
@@ -509,6 +616,7 @@ void vga_switcheroo_unregister_client(struct pci_dev *pdev)
 		pr_info("disabled\n");
 		vga_switcheroo_debugfs_fini(&vgasr_priv);
 		vgasr_priv.active = false;
+		publish_panel_route(NULL, NULL, -ENODATA, false);
 	}
 	mutex_unlock(&vgasr_mutex);
 }
@@ -725,9 +833,7 @@ static int vga_switchto_stage2(struct vga_switcheroo_client *new_client)
 
 	active = find_active_client(&vgasr_priv.clients);
 	if (!active)
-		return 0;
-
-	active->active = false;
+		return -ENODEV;
 
 	/* let HDA controller autosuspend if GPU uses driver power control */
 	if (!active->driver_power_control)
@@ -738,11 +844,18 @@ static int vga_switchto_stage2(struct vga_switcheroo_client *new_client)
 		fb_switch_outputs(new_client->fb_info);
 #endif
 
-	mutex_lock(&vgasr_priv.mux_hw_lock);
-	ret = vgasr_priv.handler->switchto(new_client->id);
-	mutex_unlock(&vgasr_priv.mux_hw_lock);
-	if (ret)
+	ret = switch_panel_route_locked(new_client->id);
+	if (ret) {
+		vga_set_default_device(active->pdev);
+#if defined(CONFIG_FB)
+		if (active->fb_info)
+			fb_switch_outputs(active->fb_info);
+#endif
+		if (!active->driver_power_control)
+			set_audio_state(active->id, VGA_SWITCHEROO_ON);
 		return ret;
+	}
+	active->active = false;
 
 	if (new_client->ops->reprobe)
 		new_client->ops->reprobe(new_client->pdev);
@@ -755,6 +868,8 @@ static int vga_switchto_stage2(struct vga_switcheroo_client *new_client)
 		set_audio_state(new_client->id, VGA_SWITCHEROO_ON);
 
 	new_client->active = true;
+	/* A previous mux-only switch may already have selected this GPU. */
+	refresh_panel_route_locked(true);
 	return 0;
 }
 
@@ -776,9 +891,9 @@ vga_switcheroo_debugfs_write(struct file *filp, const char __user *ubuf,
 			     size_t cnt, loff_t *ppos)
 {
 	char usercmd[64];
-	int ret;
+	int ret = 0;
 	bool delay = false, can_switch;
-	bool just_mux = false;
+	bool just_mux = false, power_changed = false;
 	enum vga_switcheroo_client_id client_id = VGA_SWITCHEROO_UNKNOWN_ID;
 	struct vga_switcheroo_client *client = NULL;
 
@@ -797,14 +912,25 @@ vga_switcheroo_debugfs_write(struct file *filp, const char __user *ubuf,
 
 	/* pwr off the device not in use */
 	if (strncmp(usercmd, "OFF", 3) == 0) {
+		refresh_panel_route_locked(false);
 		list_for_each_entry(client, &vgasr_priv.clients, list) {
 			if (client->active || client_is_audio(client))
 				continue;
 			if (client->driver_power_control)
 				continue;
+			/* MDIS/MIGD leave client->active unchanged. Never power off
+			 * a client still driving the panel, or an unknown route.
+			 */
+			if (vgasr_priv.read_panel_owner &&
+			    vga_switcheroo_panel_route(client->pdev) != 0) {
+				ret = -EBUSY;
+				goto out;
+			}
 			set_audio_state(client->id, VGA_SWITCHEROO_OFF);
-			if (client->pwr_state == VGA_SWITCHEROO_ON)
+			if (client->pwr_state == VGA_SWITCHEROO_ON) {
 				vga_switchoff(client);
+				power_changed = true;
+			}
 		}
 		goto out;
 	}
@@ -815,8 +941,10 @@ vga_switcheroo_debugfs_write(struct file *filp, const char __user *ubuf,
 				continue;
 			if (client->driver_power_control)
 				continue;
-			if (client->pwr_state == VGA_SWITCHEROO_OFF)
+			if (client->pwr_state == VGA_SWITCHEROO_OFF) {
 				vga_switchon(client);
+				power_changed = true;
+			}
 			set_audio_state(client->id, VGA_SWITCHEROO_ON);
 		}
 		goto out;
@@ -856,10 +984,12 @@ vga_switcheroo_debugfs_write(struct file *filp, const char __user *ubuf,
 
 	vgasr_priv.delayed_switch_active = false;
 
-	if (just_mux) {
-		mutex_lock(&vgasr_priv.mux_hw_lock);
-		ret = vgasr_priv.handler->switchto(client_id);
-		mutex_unlock(&vgasr_priv.mux_hw_lock);
+	/* A mux-only command leaves the logical active client unchanged.
+	 * A subsequent full request for that client must route the panel back.
+	 */
+	if (just_mux || (client->active && vgasr_priv.read_panel_owner &&
+			 vga_switcheroo_panel_route(client->pdev) != 1)) {
+		ret = switch_panel_route_locked(client_id);
 		goto out;
 	}
 
@@ -869,13 +999,17 @@ vga_switcheroo_debugfs_write(struct file *filp, const char __user *ubuf,
 	/* okay we want a switch - test if devices are willing to switch */
 	can_switch = check_can_switch();
 
-	if (can_switch == false && delay == false)
+	if (!can_switch && !delay) {
+		ret = -EBUSY;
 		goto out;
+	}
 
 	if (can_switch) {
 		ret = vga_switchto_stage1(client);
-		if (ret)
+		if (ret) {
 			pr_err("switching failed stage 1 %d\n", ret);
+			goto out;
+		}
 
 		ret = vga_switchto_stage2(client);
 		if (ret)
@@ -892,8 +1026,10 @@ vga_switcheroo_debugfs_write(struct file *filp, const char __user *ubuf,
 	}
 
 out:
+	if (power_changed)
+		refresh_panel_route_locked(true);
 	mutex_unlock(&vgasr_mutex);
-	return cnt;
+	return ret < 0 ? ret : (ssize_t)cnt;
 }
 
 static const struct file_operations vga_switcheroo_debugfs_fops = {
@@ -904,6 +1040,19 @@ static const struct file_operations vga_switcheroo_debugfs_fops = {
 	.llseek = seq_lseek,
 	.release = single_release,
 };
+
+/* Independent hardware readback; the '+' in the switch file denotes the
+ * full-switch policy client and may differ after a mux-only operation.
+ */
+static int panel_owner_show(struct seq_file *m, void *unused)
+{
+	guard(spinlock_irqsave)(&panel_route_lock);
+	if (panel_owner_id < 0 || !panel_gpus[panel_owner_id])
+		return -ENODATA;
+	seq_printf(m, "%s\n", pci_name(panel_gpus[panel_owner_id]));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(panel_owner);
 
 static void vga_switcheroo_debugfs_fini(struct vgasr_priv *priv)
 {
@@ -919,6 +1068,8 @@ static void vga_switcheroo_debugfs_init(struct vgasr_priv *priv)
 
 	priv->debugfs_root = debugfs_create_dir("vgaswitcheroo", NULL);
 
+	if (priv->read_panel_owner)
+		debugfs_create_file("panel_owner", 0444, priv->debugfs_root, NULL, &panel_owner_fops);
 	debugfs_create_file("switch", 0644, priv->debugfs_root, NULL,
 			    &vga_switcheroo_debugfs_fops);
 }
@@ -930,7 +1081,7 @@ static void vga_switcheroo_debugfs_init(struct vgasr_priv *priv)
  *
  * Return: 0 on success. -EINVAL if no delayed switch is pending, if the client
  * has unregistered in the meantime or if there are other clients blocking the
- * switch. If the actual switch fails, an error is reported and 0 is returned.
+ * switch. Hardware switching errors are returned to the caller.
  */
 int vga_switcheroo_process_delayed_switch(void)
 {
@@ -955,7 +1106,7 @@ int vga_switcheroo_process_delayed_switch(void)
 		pr_err("delayed switching failed stage 2 %d\n", ret);
 
 	vgasr_priv.delayed_switch_active = false;
-	err = 0;
+	err = ret;
 err:
 	mutex_unlock(&vgasr_mutex);
 	return err;
@@ -1020,9 +1171,16 @@ static int vga_switcheroo_runtime_suspend(struct device *dev)
 		return ret;
 	mutex_lock(&vgasr_mutex);
 	if (vgasr_priv.handler->switchto) {
-		mutex_lock(&vgasr_priv.mux_hw_lock);
-		vgasr_priv.handler->switchto(VGA_SWITCHEROO_IGD);
-		mutex_unlock(&vgasr_priv.mux_hw_lock);
+		ret = switch_panel_route_locked(VGA_SWITCHEROO_IGD);
+		if (vgasr_priv.read_panel_owner && ret) {
+			/* No platform power cut or bus-wide D3cold transition has
+			 * happened. Undo just the successful PCI suspend.
+			 */
+			mutex_unlock(&vgasr_mutex);
+			dev_warn_ratelimited(dev, "could not route panel to IGD: %d\n", ret);
+			ret = dev->bus->pm->runtime_resume(dev);
+			return ret ?: -EBUSY;
+		}
 	}
 	pci_bus_set_current_state(pdev->bus, PCI_D3cold);
 	vga_switcheroo_power_switch(pdev, VGA_SWITCHEROO_OFF);
